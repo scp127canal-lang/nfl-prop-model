@@ -33,9 +33,13 @@ import streamlit as st
 
 from src.evaluation import backtest as bt
 from src.evaluation import devig as dv
+from src.evaluation import journal as jr
+from src.ingestion import live_injuries as li
 from src.ingestion import odds_client as oc
 from src.ingestion import weather_client as wc
+from src.models import ev_calculator as evc
 from src.models import game_sim as gs
+from src.models import parlay as pl
 from src.utils import entity_resolution as er
 from src.utils.secrets import get_secret
 
@@ -50,9 +54,10 @@ STAT_LABELS = {
     "rush_attempts": "Rush attempts", "rush_longest": "Longest rush", "receptions": "Receptions",
     "reception_yds": "Receiving yards", "reception_longest": "Longest reception", "targets": "Targets",
     "anytime_td": "Touchdowns", "first_td": "First TD", "rec_tds": "Receiving TDs", "rush_tds": "Rushing TDs",
+    "rush_reception_yds": "Rush + receiving yards",
 }
 STAT_ORDER = ["pass_yds", "pass_completions", "pass_attempts", "pass_tds", "pass_interceptions", "reception_yds",
-              "receptions", "targets", "rush_yds", "rush_attempts", "anytime_td", "reception_longest",
+              "receptions", "targets", "rush_yds", "rush_attempts", "rush_reception_yds", "anytime_td", "reception_longest",
               "rush_longest", "first_td"]
 MARKET_GROUP_LABELS = {"main": "Main (ML / spread / total)", "team_totals": "Team totals",
                        "alternates": "Alternate lines", "player_props": "Player props"}
@@ -132,6 +137,7 @@ SESSION_DEFAULTS: dict[str, Any] = {
     "sharp_book": SHARP_AUTO, "devig_method": "shin", "last_pull": None, "pull_error": None,
     "live_calls": 0, "qb_staged": {}, "qb_eff": gs.BACKUP_QB_EFFICIENCY, "qb_att_share": 1.0,
     "depth_applied": None, "sim_runs": 0, "weather": {}, "weather_fetched_at": None,
+    "live_injuries": None, "live_injuries_at": None, "live_injury_errors": [], "auto_out_seen": [],
 }
 
 
@@ -159,7 +165,7 @@ def depth_players(con: duckdb.DuckDBPyConnection, today: pd.Timestamp | None = N
     unplayed game from yesterday through ``days`` ahead (so a team coming off a Thursday game is
     still listed), one row per player. ``default_out`` marks players listed
     Out / Doubtful / IR (or otherwise out per the roster), the multiselect's preloaded value."""
-    cols = ["gsis_id", "player_name", "position", "team", "game_id", "game_date", "injury_status", "is_out",
+    cols = ["gsis_id", "player_name", "position", "team", "game_id", "game", "game_date", "injury_status", "is_out",
             "roster_only", "depth_rank", "qual_games", "default_out", "label"]
     if not table_exists(con, "player_features"):
         return pd.DataFrame(columns=cols)
@@ -174,8 +180,9 @@ def depth_players(con: duckdb.DuckDBPyConnection, today: pd.Timestamp | None = N
                     UNION ALL SELECT game_id, game_date, away_team FROM schedules WHERE TRUE {unplayed}),
              nxt AS (SELECT team, game_id FROM tg WHERE game_date BETWEEN ? AND ?
                      QUALIFY ROW_NUMBER() OVER (PARTITION BY team ORDER BY game_date, game_id) = 1)
-        SELECT f.gsis_id, f.player_name, f.position, f.team, f.game_id, f.game_date, f.injury_status, f.is_out, {extra}
-        FROM player_features f JOIN nxt USING (team, game_id)
+        SELECT f.gsis_id, f.player_name, f.position, f.team, f.game_id, s.away_team || ' @ ' || s.home_team AS game,
+               f.game_date, f.injury_status, f.is_out, {extra}
+        FROM player_features f JOIN nxt USING (team, game_id) JOIN schedules s ON s.game_id = f.game_id
         WHERE f.eligible AND f.position IN ('QB', 'RB', 'FB', 'WR', 'TE')
         QUALIFY ROW_NUMBER() OVER (PARTITION BY f.gsis_id ORDER BY f.game_date) = 1""",
                      [(today - pd.Timedelta(days=1)).date(), (today + pd.Timedelta(days=days)).date()]).df()
@@ -225,6 +232,86 @@ def manual_depth_ids(spec: dict[str, Any] | None) -> set[str]:
     if not spec:
         return set()
     return set(spec.get("starting_qbs", {}).values()) | set(spec.get("reactivate", []))
+
+
+# ======================================================================================
+# Live injuries (ESPN / Sleeper, free): auto Out / IR / Suspended / Inactive
+# ======================================================================================
+def merge_live_injuries(players: pd.DataFrame, injuries: pd.DataFrame | None) -> pd.DataFrame:
+    """Slate players + live designation (``live_status``, ``live_source``, ``auto_out``).
+
+    ``auto_out`` players (live Out / IR / Suspended / Inactive / PUP) join ``default_out``, so
+    they are preloaded in the Inactive multiselect and excluded from every simulation."""
+    p = players.copy()
+    for c in ("live_status", "live_source"):
+        p[c] = pd.Series([None] * len(p), index=p.index, dtype=object)
+    p["auto_out"] = False
+    if p.empty or injuries is None or len(injuries) == 0:
+        return p
+    m = li.match_to_players(injuries, p).set_index("gsis_id")
+    if m.empty:
+        return p
+    p["live_status"] = p["gsis_id"].map(m["live_status"]).astype(object)
+    p["live_source"] = p["gsis_id"].map(m["live_source"]).astype(object)
+    p["auto_out"] = p["gsis_id"].map(m["auto_out"]).fillna(False).astype(bool)
+    p["default_out"] = p["default_out"].astype(bool) | p["auto_out"]
+    show = p["live_status"].notna() & (p["live_status"] != "Active") & (p["live_status"] != p["injury_status"])
+    p.loc[show, "label"] = (p.loc[show, "label"] + " · live: " + p.loc[show, "live_status"].astype(str)
+                            + " (" + p.loc[show, "live_source"].astype(str) + ")")
+    return p
+
+
+def slate_players(version: str) -> pd.DataFrame:
+    """Depth-panel players with the session's latest live injury designations merged in."""
+    return merge_live_injuries(cached_depth_players(version), st.session_state.get("live_injuries"))
+
+
+def refresh_live_injuries(force: bool = False, apply: bool = False) -> list[str]:
+    """Fetch live injuries (15-min cache; ``force`` bypasses it) and stage newly detected outs.
+
+    Players detected out for the first time are added to the Inactive multiselect; players the
+    user already re-activated by hand stay active. ``apply`` also makes the staged spec the
+    applied one (Pull Live Odds). Returns the newly detected gsis_ids. Network failures never raise."""
+    s = st.session_state
+    if force:
+        li.get_live_injuries.clear()
+    try:
+        res = li.get_live_injuries()
+    except Exception as exc:  # noqa: BLE001 - optional data, never block the app
+        logger.exception("live injuries failed")
+        res = {"injuries": None, "fetched_at": None, "sources": [], "errors": [type(exc).__name__]}
+    if res.get("fetched_at") and res.get("sources"):
+        s["live_injuries"] = res["injuries"]
+        s["live_injuries_at"] = res["fetched_at"]
+        s["live_injury_sources"] = list(res["sources"])
+    s["live_injury_errors"] = list(res.get("errors") or [])
+    s["live_injuries_checked"] = True
+    try:
+        players = slate_players(db_version())
+    except Exception:  # noqa: BLE001 - e.g. missing database
+        logger.exception("slate players unavailable")
+        return []
+    seen = set(s.get("auto_out_seen") or [])
+    new = [i for i in players.loc[players["auto_out"], "gsis_id"] if i not in seen]
+    s["auto_out_seen"] = sorted(seen | set(new))
+    if new and "depth_inactive" in s:
+        s["depth_inactive"] = list(dict.fromkeys(list(s["depth_inactive"]) + new))
+    if apply and s.get("depth_applied") is not None:
+        s["depth_applied"] = staged_depth_spec(players)
+    return new
+
+
+def auto_out_by_game(players: pd.DataFrame, applied: dict[str, Any] | None = None) -> dict[str, list[str]]:
+    """Game label -> "Name (POS, TEAM · Status)" for live auto-outs (still inactive in ``applied``)."""
+    if players.empty or "auto_out" not in players:
+        return {}
+    d = players[players["auto_out"]]
+    if applied is not None:
+        d = d[d["gsis_id"].isin(set(applied.get("inactive", [])))]
+    out: dict[str, list[str]] = {}
+    for r in d.sort_values(["game", "team", "player_name"]).itertuples(index=False):
+        out.setdefault(str(r.game), []).append(f"{r.player_name} ({r.position}, {r.team} · {r.live_status})")
+    return out
 
 
 # ======================================================================================
@@ -297,9 +384,13 @@ def clear_simulation_caches() -> None:
     cached_players.clear()
 
 
-def rerun_simulations_callback(spec: dict[str, Any]) -> None:
-    """``on_click`` of "Re-run Match Simulations": apply the staged injury / depth overrides and
-    recompute every 10k-trial simulation (scanner + player sim). Makes no HTTP calls."""
+def rerun_simulations_callback(spec: dict[str, Any] | None = None) -> None:
+    """``on_click`` of "Re-run Match Simulations": refresh live injuries (ESPN / Sleeper, free),
+    apply the staged injury / depth overrides and recompute every 10k-trial simulation (scanner +
+    player sim). Never calls the Odds API."""
+    new_outs = refresh_live_injuries(force=True)
+    if spec is None or new_outs:
+        spec = staged_depth_spec(slate_players(db_version()))
     st.session_state["depth_applied"] = spec
     st.session_state["sim_runs"] = st.session_state.get("sim_runs", 0) + 1
     try:    # live weather: only here, on the explicit button click (rule 2)
@@ -442,7 +533,7 @@ def price_markets(con: duckdb.DuckDBPyConnection, sharp_priority: Sequence[str] 
     (``weather_client``); a game without an entry gets dome weather if it has a roof, else none.
     """
     diag: dict[str, Any] = {"unmatched_players": [], "unsupported_markets": {}, "games_without_model": [],
-                            "inactive_players": 0}
+                            "inactive_players": 0, "roster_rejected": {}}
     inactive = set((depth or {}).get("inactive", []))
     manual = manual_depth_ids(depth)
     odds = latest_odds(con, include_started, now)
@@ -472,6 +563,9 @@ def price_markets(con: duckdb.DuckDBPyConnection, sharp_priority: Sequence[str] 
             diag["games_without_model"].append(gid)
             continue
         hist_depth = player_history(sim)
+        home_t, away_t = con.execute("SELECT home_team, away_team FROM schedules WHERE game_id = ?",
+                                     [gid]).fetchall()[0]
+        roster = evc.game_roster(sim.players if sim is not None else None, home_t, away_t)
         base_sim: list[gs.SimResult | None] = []      # lazily simulated without overrides (TD scaling)
         for r in g.itertuples(index=False):
             mk, name = r.market_key, r.outcome_name
@@ -503,6 +597,10 @@ def price_markets(con: duckdb.DuckDBPyConnection, sharp_priority: Sequence[str] 
                 if pid in inactive:
                     diag["inactive_players"] += 1
                     continue
+                why = evc.roster_check(pid, roster, home_t, away_t)     # strict per-game roster
+                if why is not None:
+                    diag["roster_rejected"][why] = diag["roster_rejected"].get(why, 0) + 1
+                    continue
                 if stat in TD_STATS:
                     tp = tdp[(tdp["game_id"] == gid) & (tdp["gsis_id"] == pid)]
                     if len(tp) and sim is not None and (depth is not None or w) and _depth_touches(sim, pid):
@@ -529,6 +627,9 @@ def price_markets(con: duckdb.DuckDBPyConnection, sharp_priority: Sequence[str] 
                 "game_id": gid, "game": r.game, "commence_time_utc": r.commence_time_utc, "event_id": r.event_id,
                 "market_key": mk, "market_category": bt.market_category(mk.removesuffix("_alternate")),
                 "is_alternate": "alternate" in mk, "selection": label, "side": side, "line": point,
+                "outcome_name": name, "outcome_description": r.outcome_description,
+                "home_team": r.home_team, "away_team": r.away_team,
+                "roster_valid": True if mk not in GAME_MARKETS else None,
                 "gsis_id": r.gsis_id if isinstance(r.gsis_id, str) else None,
                 "best_book": r.best_book, "best_american": r.best_price_american,
                 "best_decimal": r.best_price_decimal, "fair_prob": r.fair_prob, "fair_source": r.fair_source,
@@ -542,6 +643,7 @@ def price_markets(con: duckdb.DuckDBPyConnection, sharp_priority: Sequence[str] 
         return out, diag
     out["model_prob"] = (out["model_p_win"] / (1 - out["model_p_push"].clip(0, 0.999))).clip(bt.EPS, 1 - bt.EPS)
     out = blend_thin_history(out)
+    out = evc.attach_circa(out, evc.circa_quotes(odds, devig_method))
     out["fair_american"] = dv.decimal_to_american(1 / out["fair_prob"].clip(bt.EPS, 1 - bt.EPS))
     out["model_american"] = dv.decimal_to_american(1 / out["model_prob"])
     return out, diag
@@ -643,6 +745,65 @@ def scanner_table(evaluated: pd.DataFrame, positive_only: bool = True, categorie
                   min_hist_games: int | None = None, min_books: int | None = None) -> pd.DataFrame:
     return format_scanner(filter_evaluated(evaluated, positive_only, categories, games, books, include_alternates,
                                            max_edge_pct, min_hist_games, min_books))
+
+
+# ======================================================================================
+# Parlay builder & bet journal
+# ======================================================================================
+PARLAY_LEG_KEYS = ("game_id", "market_key", "outcome_name", "outcome_description", "line", "gsis_id", "model_prob",
+                   "home_team", "away_team", "selection_key")
+
+
+def parlay_legs(rows: pd.DataFrame, labels: Sequence[str]) -> list[dict[str, Any]]:
+    """JSON-able legs from scanner rows (``labels`` = the screener's "Jugada" text)."""
+    legs = []
+    for (_, r), label in zip(rows.iterrows(), labels):
+        leg = {k: (None if k not in r or (isinstance(r[k], float) and np.isnan(r[k])) else r[k])
+               for k in PARLAY_LEG_KEYS}
+        leg["model_prob"] = float(leg["model_prob"])
+        leg["line"] = None if leg["line"] is None else float(leg["line"])
+        leg["label"] = str(label)
+        legs.append(leg)
+    return legs
+
+
+def parlay_outcomes(con: duckdb.DuckDBPyConnection, legs: Sequence[dict[str, Any]], n_trials: int, seed: int,
+                    depth: dict | None = None, weather: dict[str, dict] | None = None) -> list[np.ndarray | None]:
+    """Per-trial win indicators for every leg; legs of one game share that game's simulation."""
+    sims: dict[str, tuple] = {}
+    out = []
+    for leg in legs:
+        gid = leg["game_id"]
+        if gid not in sims:
+            w = (weather or {}).get(gid) or controlled_weather(con, gid)
+            sims[gid] = simulate_for_game(con, gid, n_trials, seed, depth=depth, weather=w)
+        sim, scores = sims[gid]
+        out.append(pl.leg_indicator(leg, sim, scores))
+    return out
+
+
+def log_pick_callback(row: dict[str, Any], odds_key: str, book_key: str = "log_book") -> None:
+    """``on_click`` of "Log Pick": append the pick (price from the card's input) to the journal."""
+    taken = st.session_state.get(odds_key)
+    if taken is None or abs(float(taken)) < 100:
+        st.session_state["journal_msg"] = ("error", "Momio inválido: usa formato americano (≥ +100 o ≤ -100).")
+        return
+    pick = jr.make_pick(row, float(taken), book=str(st.session_state.get(book_key) or "draftea"))
+    try:
+        ok = jr.append_pick(pick)
+    except OSError as exc:
+        st.session_state["journal_msg"] = ("error", f"No se pudo escribir la bitácora: {exc}")
+        return
+    st.session_state["journal_msg"] = (("success", f"Pick registrado: {row.get('selection')} @ {int(taken):+d}") if ok
+                                       else ("warning", "Ese pick ya estaba registrado a ese momio."))
+
+
+def journal_version() -> str:
+    p = jr.journal_path()
+    if not p.exists():
+        return "missing"
+    s = p.stat()
+    return f"{s.st_mtime_ns}:{s.st_size}"
 
 
 # ======================================================================================
@@ -934,6 +1095,7 @@ def pull_live_odds_callback(groups: Sequence[str], regions: Sequence[str], max_e
         logger.exception("live odds pull failed")
         st.session_state["pull_error"] = oc.redact(str(exc))
     _clear_caches()
+    refresh_live_injuries(force=True, apply=True)   # free feeds: new outs are applied with the fresh odds
 
 
 def load_cached_odds_callback() -> None:
@@ -967,6 +1129,23 @@ def cached_price_markets(version: str, sharp_priority: tuple[str, ...], devig_me
     with connect() as con:
         return price_markets(con, sharp_priority, devig_method, n_trials, seed, include_started,
                              depth=json.loads(depth), weather=json.loads(weather))
+
+
+@st.cache_data(show_spinner="Simulating parlay correlation…", max_entries=32)
+def cached_parlay_outcomes(version: str, legs_json: str, n_trials: int, seed: int, depth: str = "null",
+                           weather: str = "null") -> list[np.ndarray | None]:
+    with connect() as con:
+        return parlay_outcomes(con, json.loads(legs_json), n_trials, seed, depth=json.loads(depth),
+                               weather=json.loads(weather))
+
+
+@st.cache_data(show_spinner=False, ttl=300)
+def cached_journal_report(version: str, journal_ver: str, devig_method: str) -> pd.DataFrame:
+    journal = jr.load_journal()
+    if journal.empty:
+        return journal
+    with connect() as con:
+        return jr.journal_report(con, journal, devig_method)
 
 
 @st.cache_data(show_spinner=False)

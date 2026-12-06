@@ -46,6 +46,13 @@ Weather (``simulate_game(..., weather={...})``, from ``src.ingestion.weather_cli
   (-5% when both), weighted toward yards per reception (deep balls) rather than catch rate.
 Domes / unavailable forecasts change nothing.
 
+Defense vs. position (``defense_vs_position`` table, ``team_ratings``): what the opposing defense
+allowed per opportunity to each position over its last 5 games, as a factor in [0.90, 1.10].
+WR / TE / RB receiving efficiency uses ``sqrt(position factor x QB passing factor)`` (split like
+the other efficiency changes: ``catch_rate x f^0.4``, ``ypr x f^0.6``), so the QB's passing
+yards (the sum over his receivers) carry the overall pass defense; RB / QB rushing scale yards
+per carry. Missing table -> no adjustment.
+
 ``simulate_game(game_id, usage_overrides=None)`` returns a ``SimResult`` holding the full trial
 arrays, so any line (Over X.5, alt X+) is priced with ``prob_over`` / ``prob_at_least``.
 
@@ -124,8 +131,9 @@ MARKET_STATS = {
     "player_rush_yds": "rush_yds", "player_rush_attempts": "rush_attempts", "player_rush_longest": "rush_longest",
     "player_reception_yds": "reception_yds", "player_receptions": "receptions",
     "player_reception_longest": "reception_longest", "player_anytime_td": "anytime_td",
-    "player_1st_td": "first_td",
+    "player_1st_td": "first_td", "player_rush_reception_yds": "rush_reception_yds",
 }
+DVP_TABLE = "defense_vs_position"     # built by src.features.team_ratings.build_defense_vs_position
 
 
 # ======================================================================================
@@ -342,7 +350,7 @@ def load_players(con: duckdb.DuckDBPyConnection, game_id: str) -> pd.DataFrame:
     opt = {"qual_games": "NULL::INTEGER", "target_share_prior": "NULL::DOUBLE", "carry_share_prior": "NULL::DOUBLE",
            "snap_share_expected": "NULL::DOUBLE", "roster_only": "FALSE", "roster_status": "NULL::VARCHAR",
            "depth_rank": "NULL::DOUBLE", "target_share_ewm3": "NULL::DOUBLE", "target_share_ewm5": "NULL::DOUBLE",
-           "carry_share_ewm3": "NULL::DOUBLE", "carry_share_ewm5": "NULL::DOUBLE"}
+           "carry_share_ewm3": "NULL::DOUBLE", "carry_share_ewm5": "NULL::DOUBLE", "roster_valid": "TRUE"}
     extra = ", ".join(f"{c if c in have else d} AS {c}" for c, d in opt.items())
     pf = con.execute(f"""
         SELECT gsis_id, player_name, team, position, game_date, is_out, injury_status,
@@ -386,6 +394,8 @@ def load_players(con: duckdb.DuckDBPyConnection, game_id: str) -> pd.DataFrame:
         prior = pd.to_numeric(df[f"{c}_prior"], errors="coerce").fillna(0.0)
         df[f"{c}_if_active"] = (w_own * own + (1 - w_own) * prior).where(df["usage_prior_weight"] > 0, own)
     df["roster_only"] = df["roster_only"].fillna(False).astype(bool)
+    # roster_valid (player_usage) = not out and still on the team; depth overrides may re-activate
+    df["roster_valid"] = df["roster_valid"].fillna(True).astype(bool)
     df["active"] = ~df["is_out"].fillna(False).astype(bool)
     # One starting QB per team: the healthy QB highest on the depth chart, then by recent snaps.
     df["is_starting_qb"] = False
@@ -717,6 +727,59 @@ def apply_weather(players: pd.DataFrame, params: Mapping[str, "TeamParams"], wea
     return df, f
 
 
+def defense_factors(con: duckdb.DuckDBPyConnection, game_id: str) -> dict[str, dict[str, float]]:
+    """Offense team -> DvP factors of the defense it faces in ``game_id`` ({} without the table)."""
+    exists = con.execute("SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
+                         [DVP_TABLE]).fetchone()[0]
+    if not exists:
+        return {}
+    df = con.execute(f"""SELECT d.*, s.home_team, s.away_team FROM {DVP_TABLE} d
+                         JOIN schedules s USING (game_id) WHERE d.game_id = ?""", [game_id]).df()
+    out = {}
+    for r in df.to_dict("records"):
+        offense = r["away_team"] if r["team"] == r["home_team"] else r["home_team"]
+        out[offense] = {k.removeprefix("dvp_").removesuffix("_factor"): float(v) for k, v in r.items()
+                        if k.startswith("dvp_") and k.endswith("_factor") and v is not None and not pd.isna(v)}
+        out[offense]["games"] = float(r.get("dvp_games") or 0)
+    return out
+
+
+DVP_REC_METRIC = {"WR": "wr_rec", "TE": "te_rec", "RB": "rb_rec", "FB": "rb_rec"}
+DVP_RUSH_METRIC = {"RB": "rb_rush", "FB": "rb_rush", "QB": "qb_rush"}
+
+
+def apply_defense_vs_position(players: pd.DataFrame, factors: Mapping[str, Mapping[str, float]]
+                              ) -> tuple[pd.DataFrame, dict[str, dict[str, float]]]:
+    """Scale each offense's efficiency by the opposing defense's DvP factors (copy).
+
+    Returns the players and, per team, the effective multipliers applied (``WR_rec``, ``RB_rush`` ...)."""
+    df = players.copy()
+    applied: dict[str, dict[str, float]] = {}
+    for team, f in (factors or {}).items():
+        m = df["team"] == team
+        if not m.any():
+            continue
+        qb_pass = float(f.get("qb_pass", 1.0))
+        eff: dict[str, float] = {"QB_pass": qb_pass}
+        for pos, metric in DVP_REC_METRIC.items():
+            rec = float(np.sqrt(float(f.get(metric, 1.0)) * qb_pass))
+            mp = m & (df["position"] == pos)
+            if mp.any() and abs(rec - 1.0) > 1e-9:
+                df.loc[mp, "catch_rate"] = np.clip(df.loc[mp, "catch_rate"] * rec ** YPA_CATCH_EXPONENT, 0.3, 0.95)
+                df.loc[mp, "ypr"] = np.clip(df.loc[mp, "ypr"] * rec ** (1 - YPA_CATCH_EXPONENT), 3.0, 25.0)
+            if pos != "FB":
+                eff[f"{pos}_rec"] = rec
+        for pos, metric in DVP_RUSH_METRIC.items():
+            rush = float(f.get(metric, 1.0))
+            mp = m & (df["position"] == pos)
+            if mp.any() and abs(rush - 1.0) > 1e-9:
+                df.loc[mp, "ypc"] = np.clip(df.loc[mp, "ypc"] * rush, 1.5, 9.0)
+            if pos != "FB":
+                eff[f"{pos}_rush"] = rush
+        applied[team] = eff
+    return df, applied
+
+
 def depth_overrides(players: pd.DataFrame, inactive: Sequence[str] = (), reactivate: Sequence[str] = (),
                     starting_qbs: Mapping[str, str] | None = None, qb_efficiency: float = BACKUP_QB_EFFICIENCY,
                     qb_attempt_share: float = 1.0) -> dict[str, dict[str, Any]]:
@@ -964,7 +1027,7 @@ def simulate(players: pd.DataFrame, team_params: Mapping[str, TeamParams], n_tri
             s = {"targets": targets[:, j], "receptions": receptions[:, j], "reception_yds": rec_yds[:, j],
                  "reception_longest": rec_long[:, j], "rush_attempts": carries[:, j], "rush_yds": rush_yds[:, j],
                  "rush_longest": rush_long[:, j], "rec_tds": rec_tds[:, j], "rush_tds": rush_tds[:, j],
-                 "anytime_td": rec_tds[:, j] + rush_tds[:, j]}
+                 "anytime_td": rec_tds[:, j] + rush_tds[:, j], "rush_reception_yds": rush_yds[:, j] + rec_yds[:, j]}
             if j in qb_idx:
                 completions = receptions.sum(axis=1)
                 incompletions = qb_attempts - completions
@@ -1071,7 +1134,7 @@ def simulate_game(game_id: str, usage_overrides: Mapping[str, Mapping[str, Any]]
                   db_path: Path = DEFAULT_DB_PATH, model: GameModel | None = None, kind: str = "ridge",
                   spread: float | None = None, total: float | None = None,
                   allocation: str = "constrained", depth: Mapping[str, Any] | None = None,
-                  weather: Mapping[str, Any] | None = None) -> SimResult:
+                  weather: Mapping[str, Any] | None = None, defense_adjust: bool = True) -> SimResult:
     """Simulate ``game_id`` ``n_trials`` times and return full per-player stat arrays.
 
     ``usage_overrides`` example::
@@ -1086,15 +1149,20 @@ def simulate_game(game_id: str, usage_overrides: Mapping[str, Mapping[str, Any]]
 
     ``weather``: dict from ``weather_client.get_game_weather`` (see :func:`weather_factors`),
     applied after the team-level overrides.
+
+    ``defense_adjust``: apply the opposing defense's DvP factors (``defense_vs_position``) before
+    any override, so explicit user efficiency overrides still win.
     """
     own = con is None
     con = con or duckdb.connect(str(db_path), read_only=True)
     try:
         params, _ = game_inputs(con, game_id, model=model, kind=kind, spread=spread, total=total)
         players = load_players(con, game_id)
+        dvp = defense_factors(con, game_id) if defense_adjust else {}
     finally:
         if own:
             con.close()
+    players, dvp_applied = apply_defense_vs_position(players, dvp)
     overrides: dict[str, dict[str, Any]] = {}
     if depth is not None:
         overrides = depth_overrides(players, **dict(depth))
@@ -1116,6 +1184,8 @@ def simulate_game(game_id: str, usage_overrides: Mapping[str, Mapping[str, Any]]
     if weather:
         for team in params:
             adjustments.setdefault(team, {})["weather"] = {**wf, "summary": weather.get("summary")}
+    for team, eff in dvp_applied.items():
+        adjustments.setdefault(team, {})["dvp"] = eff
     res = simulate(players, params, n_trials=n_trials, seed=seed, game_id=game_id, allocation=allocation)
     res.adjustments = adjustments
     return res

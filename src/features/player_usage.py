@@ -507,6 +507,26 @@ def apply_roster_status(panel: pd.DataFrame) -> pd.DataFrame:
     return p
 
 
+def validate_game_rosters(panel: pd.DataFrame, sched: pd.DataFrame) -> pd.DataFrame:
+    """Strict per-game roster check (eliminates cross-team false positives downstream).
+
+    * Rows whose ``team`` is not the home or away team of ``game_id`` are dropped.
+    * ``roster_valid`` = the player can produce stats in this game: not out (injury report /
+      roster status) and not gone from the team. Only that game's own report and the current
+      roster snapshot (upcoming games only) are used, so it stays point-in-time.
+    The +EV scanner prices a prop only for ``roster_valid`` players of the event's two teams
+    (``ev_calculator.roster_check``), and backup QBs only via an explicit starting-QB pick."""
+    teams = sched[["game_id", "team"]].drop_duplicates().assign(_in_game=True)
+    p = panel.merge(teams, on=["game_id", "team"], how="left")
+    bad = p["_in_game"].isna()
+    if bad.any():
+        logger.warning("Dropping %d player rows whose team is not in their game", int(bad.sum()))
+    p = p[~bad].drop(columns="_in_game")
+    gone = p["roster_status"].isin(ROSTER_GONE_STATUSES) if "roster_status" in p else False
+    p["roster_valid"] = ~p["is_out"].fillna(False).astype(bool) & ~gone
+    return p
+
+
 # --------------------------------------------------------------------------------------
 # Panel of (player, team-game)
 # --------------------------------------------------------------------------------------
@@ -659,10 +679,11 @@ def compute_player_features(con: duckdb.DuckDBPyConnection, spans: Sequence[int]
     panel = apply_roster_status(panel)
     panel = apply_injury_spillover(panel, spans)
     panel = panel[~panel["roster_status"].isin(ROSTER_GONE_STATUSES)]   # cut / traded: no longer on the team
+    panel = validate_game_rosters(panel, sched)
     lead = ["season", "week", "game_id", "game_date", "team", "opponent", "gsis_id", "player_name", "position",
             "position_group", "eligible", "roster_only", "roster_status", "depth_rank", "prior_games", "qual_games",
             "cold_start", "days_since_last_game", "last_game_team",
-            "injury_status", "is_out", "is_top2", "team_top2_out"]
+            "injury_status", "is_out", "roster_valid", "is_top2", "team_top2_out"]
     rest = sorted(c for c in panel.columns if c not in lead)
     return panel[lead + rest].sort_values(["game_date", "game_id", "team", "gsis_id"]).reset_index(drop=True)
 

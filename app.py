@@ -20,6 +20,8 @@ from src.app import components as ui
 from src.app import state
 from src.evaluation import devig as dv
 from src.ingestion import odds_client as oc
+from src.models import ev_calculator as evc
+from src.models import parlay as pl
 
 REGIONS = ["us", "us2", "eu", "uk", "au"]
 CATEGORY_ORDER = ["moneyline", "spread", "total", "team_total", "player_passing", "player_rushing",
@@ -85,7 +87,9 @@ def depth_panel(version: str) -> None:
     them (and clears the simulation caches) for the +EV scanner and the player sim alike."""
     sb = st.sidebar
     sb.subheader("Injury & depth chart overrides")
-    players = state.cached_depth_players(version)
+    if not st.session_state.get("live_injuries_checked"):     # once per session; 15-min shared cache
+        state.refresh_live_injuries()
+    players = state.slate_players(version)
     ids = players["gsis_id"].tolist()
     default_out = players.loc[players["default_out"], "gsis_id"].tolist()
     if "depth_inactive" not in st.session_state:
@@ -95,7 +99,8 @@ def depth_panel(version: str) -> None:
     labels = dict(zip(players["gsis_id"], players["label"]))
     sb.multiselect("Inactive / Out players", ids, key="depth_inactive", format_func=lambda i: labels.get(i, i),
                    placeholder="Nobody ruled out",
-                   help="Preloaded with players listed Out, Doubtful or IR for this week's slate. Their target, "
+                   help="Preloaded with players listed Out, Doubtful or IR for this week's slate, plus live "
+                        "Out / IR / Suspended / Inactive designations from ESPN & Sleeper. Their target, "
                         "carry and snap share go to 0 and their volume is redistributed to active teammates. "
                         "Missing WR1/WR2/TE1 also lowers the QB's yards per attempt (≈13.5% per 0.25 target "
                         "share). Remove a player to re-activate him.")
@@ -130,10 +135,13 @@ def depth_panel(version: str) -> None:
     pending = staged != st.session_state["depth_applied"]
     if pending:
         sb.warning("Overrides changed — re-run the simulations to apply them.")
-    rerun_button(staged, key="rerun_sidebar", primary=pending)
+    rerun_button(key="rerun_sidebar", primary=pending)
     applied = st.session_state["depth_applied"]
     sb.caption(f"Applied: {len(applied['inactive'])} out, {len(applied['reactivate'])} re-activated, "
                f"{len(applied['starting_qbs'])} QB override(s).")
+    ui.live_injury_badge(st.session_state.get("live_injuries_at"), int(players["auto_out"].sum()),
+                         st.session_state.get("live_injury_sources") or [],
+                         st.session_state.get("live_injury_errors") or [], where=sb)
     w = st.session_state.get("weather") or {}
     if st.session_state.get("weather_fetched_at"):
         windy = sum(1 for x in w.values() if float(x.get("wind_mph") or 0) > ui.HIGH_WIND_MPH)
@@ -143,14 +151,13 @@ def depth_panel(version: str) -> None:
         sb.caption("Weather: domes applied; outdoor forecasts load on Re-run (Open-Meteo, free).")
 
 
-def rerun_button(spec: dict | None = None, key: str = "rerun", primary: bool = True, where=None) -> None:
+def rerun_button(key: str = "rerun", primary: bool = True, where=None) -> None:
     where = where or st.sidebar
-    if spec is None:
-        spec = state.staged_depth_spec(state.cached_depth_players(state.db_version()))
     where.button(RERUN_LABEL, key=key, type="primary" if primary else "secondary", width="stretch",
-                 on_click=state.rerun_simulations_callback, args=(spec,),
-                 help="Apply the injury / depth overrides and the sliders, clear the cached simulations and "
-                      "re-run every 10,000-trial Monte Carlo (scanner probabilities and Edge % update too).")
+                 on_click=state.rerun_simulations_callback,
+                 help="Refresh live injuries (ESPN / Sleeper), apply the injury / depth overrides and the "
+                      "sliders, clear the cached simulations and re-run every 10,000-trial Monte Carlo "
+                      "(scanner probabilities and Edge % update too).")
 
 
 def live_odds_panel(version: str) -> None:
@@ -205,6 +212,8 @@ def scanner_tab(version: str, settings: state.Settings) -> None:
     c1.subheader("+EV Market Scanner")
     include_started = c2.toggle("Include started games", value=False, key="scan_started")
     depth = state.applied_depth_spec()
+    ui.auto_out_summary(state.auto_out_by_game(state.slate_players(version), depth),
+                        st.session_state.get("live_injuries_at"))
     priced, diag = state.cached_price_markets(version, settings.sharp_priority(), settings.devig_method,
                                               settings.n_trials, settings.seed, include_started,
                                               state.depth_json(depth),
@@ -215,6 +224,7 @@ def scanner_tab(version: str, settings: state.Settings) -> None:
         _scanner_diagnostics(diag)
         return
     ev = state.apply_bankroll(priced, settings)
+    auto_screener(ev, version, settings)
 
     f1, f2, f3, f4 = st.columns([2, 2, 2, 1])
     cats = [c for c in CATEGORY_ORDER if c in set(ev["market_category"])]
@@ -269,8 +279,60 @@ def scanner_tab(version: str, settings: state.Settings) -> None:
     _scanner_diagnostics(diag)
 
 
+def auto_screener(ev: pd.DataFrame, version: str, settings: state.Settings) -> None:
+    """Top of the scanner: plays that pass every quantitative rule, ready to check in Draftea,
+    with "Log Pick" on the top cards and the parlay builder on the rows selected in the table."""
+    rules = evc.ScreenerRules()
+    with st.container(border=True):
+        st.markdown("#### 🎯 Auto-Screener: Jugadas aprobadas para revisar en Draftea")
+        raw = evc.screen(ev, rules).reset_index(drop=True)
+        picks = evc.format_screener(raw, rules)
+        st.caption(f"Roster validado (sin suplentes ni inactivos) · Edge {rules.min_edge_pct:g}–{rules.max_edge_pct:g}% "
+                   f"· ≥ {rules.min_hist_games} juegos históricos (props) · ≥ {rules.min_books} libros "
+                   f"(≥ {rules.min_books_game_lines} en spreads/totales) · cotizado en Circa. Momio mínimo = "
+                   f"conserva ≥ {rules.draftea_min_edge_pct:g}% de edge vs la probabilidad del modelo. "
+                   f"Hora: {rules.timezone.split('/')[-1].replace('_', ' ')}.")
+        if picks.empty:
+            st.info("Ninguna jugada pasa todos los filtros con los momios cargados (revisa que `circasports` "
+                    "venga en las regiones consultadas).")
+            return
+        msg = st.session_state.pop("journal_msg", None)
+        if msg:
+            getattr(st, msg[0])(msg[1])
+        st.selectbox("Casa para la bitácora", ["draftea", "novibet", "caliente", "otra"], key="log_book",
+                     width=220)
+        ui.screener_cards(picks.head(3), raw.head(3), on_log=state.log_pick_callback)
+        selected = ui.screener_table(picks, key="screener_table")
+        parlay_builder(raw.iloc[selected], picks.iloc[selected], version, settings)
+
+
+def parlay_builder(rows: pd.DataFrame, shown: pd.DataFrame, version: str, settings: state.Settings) -> None:
+    """🧩 joint probability (shared game simulations), fair odds, ticket edge and correlation alerts."""
+    st.markdown("##### 🧩 Parlay & Correlation Builder")
+    n = len(rows)
+    if n < pl.MIN_LEGS:
+        st.caption(f"Marca de {pl.MIN_LEGS} a {pl.MAX_LEGS} jugadas en la tabla de arriba (columna de selección) "
+                   "para armar el boleto.")
+        return
+    if n > pl.MAX_LEGS:
+        st.warning(f"Seleccionaste {n} jugadas; el boleto admite máximo {pl.MAX_LEGS}.")
+        return
+    legs = state.parlay_legs(rows, shown["Jugada"].tolist())
+    depth = state.depth_json(state.applied_depth_spec())
+    weather = {gid: w for gid in {leg["game_id"] for leg in legs}
+               if (w := state.game_weather(version, gid)) is not None}
+    ind = state.cached_parlay_outcomes(version, json.dumps(legs, sort_keys=True, default=str), settings.n_trials,
+                                       settings.seed, depth, state.weather_json(weather))
+    base = pl.price_parlay(legs, ind)
+    offered = st.number_input("Momio ofrecido por tu casa (americano)", value=int(round(base["fair_american"])),
+                              step=5, key="parlay_offered", help="Ej. +450 o -120, tal como lo muestra Draftea / Novibet.")
+    res = pl.price_parlay(legs, ind, float(offered))
+    ui.parlay_summary(res, legs, ind)
+
+
 def _scanner_diagnostics(diag: dict) -> None:
-    issues = diag.get("unmatched_players") or diag.get("unsupported_markets") or diag.get("games_without_model")
+    issues = (diag.get("unmatched_players") or diag.get("unsupported_markets") or diag.get("games_without_model")
+              or diag.get("roster_rejected"))
     if not issues:
         return
     with st.expander("Pricing diagnostics"):
@@ -282,6 +344,9 @@ def _scanner_diagnostics(diag: dict) -> None:
             st.write("**Not priced by the model:**", diag["unsupported_markets"])
         if diag.get("games_without_model"):
             st.write("**Games without model inputs:**", diag["games_without_model"])
+        if diag.get("roster_rejected"):
+            st.write("**Props rejected by the per-game roster check** (other team / inactive / backup QB):",
+                     diag["roster_rejected"])
 
 
 # ======================================================================================
@@ -416,6 +481,10 @@ def _team_adjustment_note(sim, team: str, labels: dict) -> None:
     w_eff = float(wf.get("wind_pass_efficiency", 1.0)) * float(wf.get("wet_cold", 1.0))
     if abs(w_eff - 1) > 1e-9 or abs(float(wf.get("pass_rate", 1.0)) - 1) > 1e-9:
         parts.append(f"weather: pass efficiency ×{w_eff:.2f}, pass rate ×{float(wf.get('pass_rate', 1.0)):.2f}")
+    dvp = adj.get("dvp") or {}
+    moved = {k: v for k, v in dvp.items() if abs(v - 1) > 0.005}
+    if moved:
+        parts.append("defense vs. position: " + ", ".join(f"{k.replace('_', ' ')} ×{v:.2f}" for k, v in moved.items()))
     if parts:
         st.caption(f"**{team} depth adjustments:** " + " · ".join(parts))
 
@@ -477,8 +546,32 @@ def shopper_tab(version: str, settings: state.Settings) -> None:
 # ======================================================================================
 # Tab 4: backtest
 # ======================================================================================
-def backtest_tab(version: str) -> None:
+def journal_section(version: str, settings: state.Settings) -> None:
+    """📒 Real picks logged from the Auto-Screener: CLV vs Circa's last pre-kickoff line, record."""
+    with st.container(border=True):
+        st.markdown("#### 📒 Bitácora de apuestas & CLV (vs Circa)")
+        report = state.cached_journal_report(version, state.journal_version(), settings.devig_method)
+        if report.empty:
+            st.info("Aún no hay picks. Usa **Log Pick** en las tarjetas del Auto-Screener (pestaña +EV Scanner). "
+                    f"Se guardan en `{state.jr.journal_path().name}`.")
+            return
+        summary = state.jr.summary_by_market(report)
+        total = summary[summary["market_category"] == "All"].iloc[0]
+        ui.kpi_row([
+            ("Picks", f"{int(total['picks'])}", None),
+            ("Récord", f"{int(total['wins'])}-{int(total['settled'] - total['wins'])}", "Ganadas-(perdidas+push)"),
+            ("Tasa de acierto", f"{total['hit_rate']:.1%}" if pd.notna(total["hit_rate"]) else "—", None),
+            ("ROI plano", f"{total['roi_pct']:+.1f}%" if pd.notna(total["roi_pct"]) else "—", "1 unidad por pick"),
+            ("CLV promedio", f"{total['avg_clv_pct']:+.2f}%" if pd.notna(total["avg_clv_pct"]) else "—",
+             "EV del momio tomado con la probabilidad sin vig del último precio de Circa antes del kickoff "
+             "(misma línea)"),
+        ])
+        ui.journal_tables(summary, report)
+
+
+def backtest_tab(version: str, settings: state.Settings) -> None:
     st.subheader("Backtest & CLV Performance")
+    journal_section(version, settings)
     runs = state.cached_backtest_runs(version)
     if runs.empty:
         st.info("No backtest runs yet. Run `python -m src.evaluation.backtest`.")
@@ -585,7 +678,7 @@ def main() -> None:
     with t3:
         shopper_tab(version, settings)
     with t4:
-        backtest_tab(version)
+        backtest_tab(version, settings)
 
 
 if __name__ == "__main__":

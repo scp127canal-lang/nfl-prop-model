@@ -9,7 +9,8 @@ What is copied
 --------------
 * Full copies of the tables the UI and simulations read: ``team_features``, ``player_features``,
   ``player_id_map``, ``schedules``, ``backtest_results``, ``backtest_bets``, ``raw_odds``,
-  ``td_predictions``, ``rosters`` and ``players`` (the last two feed the entity resolver, rule 4).
+  ``td_predictions``, ``rosters`` and ``players`` (the last two feed the entity resolver, rule 4), and
+  ``defense_vs_position`` (DvP factors; the slim ``player_weekly`` can't rebuild it).
   ``player_features`` already carries the roster-only rows (backups / depth players with no recent
   snaps, e.g. a QB2) built by ``player_usage``, so the full active roster reaches the UI selectors.
 * ``depth_charts`` reduced to the latest snapshot per (season, team) — what the app and
@@ -19,6 +20,14 @@ What is copied
 * ``team_game_actuals``: the per-(game, offense) aggregate the game model trains on, computed
   from ``pbp`` with the exact same SQL as ``game_sim.build_game_dataset``.
 * ``pbp`` itself (and the other raw nflverse tables) is excluded.
+
+Roster validation (before anything reaches the +EV scanner)
+-----------------------------------------------------------
+:func:`validate_player_rosters` removes ``player_features`` rows of *unplayed* games whose team is
+not that game's home or away team, or whose roster status says the player left the team (cut /
+traded / retired / not on roster). Played games are untouched (training rows stay
+point-in-time). The app then prices a prop only for an active player of the event's two teams,
+and a QB only if he is the starter (``src.models.ev_calculator.roster_check``).
 
 Missing optional tables are skipped with a warning. Makes no network calls.
 """
@@ -37,6 +46,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.evaluation.backtest import SETTLE_COLUMNS  # noqa: E402
+from src.features.player_usage import ROSTER_GONE_STATUSES  # noqa: E402
 from src.models.game_sim import TEAM_GAME_ACTUALS_SQL, TEAM_GAME_ACTUALS_TABLE  # noqa: E402
 
 logger = logging.getLogger("export_deploy_db")
@@ -46,7 +56,7 @@ DEFAULT_DST = PROJECT_ROOT / "data" / "deploy_model.duckdb"
 DEFAULT_MAX_MB = 40.0
 
 FULL_TABLES = ["team_features", "player_features", "player_id_map", "schedules", "backtest_results",
-               "backtest_bets", "raw_odds", "td_predictions", "rosters", "players"]
+               "backtest_bets", "raw_odds", "td_predictions", "rosters", "players", "defense_vs_position"]
 REQUIRED_TABLES = {"team_features", "player_features", "schedules"}
 PLAYER_WEEKLY_COLUMNS = ["gsis_id", "player_name", "player_display_name", "position", "team", "game_id",
                          "season", "week", "season_type", "game_date", "targets", "receptions",
@@ -63,6 +73,28 @@ def _tables(con: duckdb.DuckDBPyConnection, schema: str) -> set[str]:
 
 def _columns(con: duckdb.DuckDBPyConnection, table: str) -> list[str]:
     return [r[0] for r in con.execute(f"DESCRIBE src.{table}").fetchall()]
+
+
+def validate_player_rosters(con: duckdb.DuckDBPyConnection, table: str = "main.player_features") -> int:
+    """Delete invalid upcoming-game rows (see module docstring); returns how many were removed."""
+    cols = {r[0] for r in con.execute(f"DESCRIBE {table}").fetchall()}
+    sched_cols = {r[0] for r in con.execute("DESCRIBE main.schedules").fetchall()}
+    unplayed = "s.home_score IS NULL" if "home_score" in sched_cols else "TRUE"
+    gone = ", ".join(f"'{g}'" for g in ROSTER_GONE_STATUSES)
+    status = f"OR f.roster_status IN ({gone})" if "roster_status" in cols else ""
+    where = f"""FROM main.schedules s WHERE s.game_id = f.game_id AND {unplayed}
+                AND (f.team NOT IN (s.home_team, s.away_team) {status})"""
+    n = con.execute(f"SELECT COUNT(*) FROM {table} f WHERE EXISTS (SELECT 1 {where})").fetchone()[0]
+    if n:
+        con.execute(f"DELETE FROM {table} f WHERE EXISTS (SELECT 1 {where})")
+        logger.warning("removed %d player_features rows failing the per-game roster check", n)
+    orphans = con.execute(f"""SELECT COUNT(*) FROM {table} f
+                              WHERE NOT EXISTS (SELECT 1 FROM main.schedules s WHERE s.game_id = f.game_id)""").fetchone()[0]
+    if orphans:
+        con.execute(f"""DELETE FROM {table} f
+                        WHERE NOT EXISTS (SELECT 1 FROM main.schedules s WHERE s.game_id = f.game_id)""")
+        logger.warning("removed %d player_features rows without a scheduled game", orphans)
+    return int(n + orphans)
 
 
 def export(src: Path = DEFAULT_SRC, dst: Path = DEFAULT_DST, max_mb: float = DEFAULT_MAX_MB) -> dict[str, int]:
@@ -117,6 +149,7 @@ def export(src: Path = DEFAULT_SRC, dst: Path = DEFAULT_DST, max_mb: float = DEF
             raise RuntimeError("Source DB has neither pbp nor team_game_actuals; the game model can't be fit")
 
         con.execute("DETACH src")
+        validate_player_rosters(con)
         for t in sorted(_tables(con, con.execute("SELECT current_database()").fetchone()[0])):
             counts[t] = con.execute(f'SELECT COUNT(*) FROM main."{t}"').fetchone()[0]
         con.execute("CHECKPOINT")

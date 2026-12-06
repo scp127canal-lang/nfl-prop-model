@@ -6,6 +6,7 @@ reserved for profit/loss and best/off-market status, which always carry a text l
 
 from __future__ import annotations
 
+import hashlib
 from typing import Sequence
 
 import numpy as np
@@ -94,6 +95,141 @@ def weather_badge(weather: dict | None, where=None) -> None:
     where = where or st
     text, color, high = weather_label(weather)
     where.badge(text, icon=":material/warning:" if high else None, color=color)
+
+
+# ======================================================================================
+# Live injuries
+# ======================================================================================
+def live_injury_badge(fetched_at: str | None, n_out: int, sources: Sequence[str], errors: Sequence[str],
+                      where=None) -> None:
+    """Compact badge: last live injury refresh (UTC) and how many slate players it ruled out."""
+    where = where or st
+    if not fetched_at:
+        why = "disabled" if any("disabled" in e for e in errors) else "unavailable"
+        where.badge(f"Live injuries {why} — using the nflverse report", icon=":material/healing:", color="gray")
+        return
+    src = " + ".join(sources) or "—"
+    where.badge(f"Injuries {fetched_at[11:16]} UTC · {src} · {n_out} auto-out", icon=":material/healing:",
+                color="orange" if n_out else "green")
+    if errors:
+        where.caption(f"Partial refresh ({', '.join(errors)}).")
+
+
+def auto_out_summary(by_game: dict[str, list[str]], fetched_at: str | None) -> None:
+    """Badge + per-game list of players excluded automatically from the live feeds."""
+    n = sum(len(v) for v in by_game.values())
+    when = f"{fetched_at[11:16]} UTC" if fetched_at else "sin actualizar"
+    st.badge(f"Lesiones en vivo: {when} · {n} bajas automáticas", icon=":material/healing:",
+             color="orange" if n else "gray")
+    if by_game:
+        with st.expander(f"Bajas automáticas por partido ({len(by_game)} partidos)"):
+            for game, names in by_game.items():
+                st.markdown(f"**{game}:** " + ", ".join(names))
+
+
+# ======================================================================================
+# Auto-Screener
+# ======================================================================================
+SCREENER_COLUMN_CONFIG = {
+    "Línea": st.column_config.NumberColumn(format="%.1f"),
+    "Edge %": st.column_config.ProgressColumn(format="%.1f", min_value=0.0, max_value=15.0,
+                                              help="Probabilidad del modelo menos probabilidad justa sin vig (pp)"),
+    "Momio Mínimo Aceptable en Draftea": st.column_config.TextColumn(
+        help="Peor momio americano que aún deja ≥ 3% de edge frente a la probabilidad del modelo"),
+    "Libros": st.column_config.NumberColumn(format="%d"),
+}
+
+
+def screener_cards(top: pd.DataFrame, raw: pd.DataFrame | None = None, on_log=None) -> None:
+    """Up to three highlighted plays side by side, each with a taken-price input and "Log Pick"."""
+    if top.empty:
+        return
+    cols = st.columns(len(top))
+    for i, (col, (_, r)) in enumerate(zip(cols, top.iterrows())):
+        with col.container(border=True, height="stretch"):
+            st.caption(r["Partido & Hora"])
+            st.markdown(f"**{r['Jugada']}**")
+            st.metric("Edge", f"{r['Edge %']:.1f}%")
+            st.markdown(f"Momio mínimo en Draftea: **{r['Momio Mínimo Aceptable en Draftea']}**  \n"
+                        f"Modelo: {r['Prob. Modelo (Fair)']}  \nCirca: {r['Línea & Momio Circa']}")
+            st.caption(r["Señal Circa"] or "")
+            if raw is None or on_log is None or i >= len(raw):
+                continue
+            row = raw.iloc[i]
+            key = "take_" + hashlib.md5(str(row["selection_key"]).encode("utf-8")).hexdigest()[:12]
+            default = row.get("best_american")
+            st.number_input("Momio tomado", value=int(default) if pd.notna(default) else -110, step=5, key=key)
+            st.button("📝 Log Pick", key=f"log_{key}", width="stretch", on_click=on_log,
+                      args=(_json_row(row), key))
+
+
+def _json_row(row: pd.Series) -> dict:
+    out = {}
+    for k, v in row.items():
+        if isinstance(v, (np.generic,)):
+            v = v.item()
+        out[k] = v
+    return out
+
+
+def screener_table(df: pd.DataFrame, key: str) -> list[int]:
+    """Screener table with multi-row selection (feeds the parlay builder); returns selected positions."""
+    event = st.dataframe(df, width="stretch", hide_index=True, column_config=SCREENER_COLUMN_CONFIG, key=key,
+                         height=min(38 + 35 * max(len(df), 1), 420), alt="Jugadas aprobadas por el Auto-Screener",
+                         on_select="rerun", selection_mode="multi-row")
+    rows = list(getattr(getattr(event, "selection", None), "rows", []) or [])
+    return [r for r in rows if r < len(df)]
+
+
+def parlay_summary(res: dict, legs: Sequence[dict], indicators: Sequence) -> None:
+    """KPIs of a priced parlay + correlation badge and pair table."""
+    c = st.columns(4)
+    c[0].metric("Prob. conjunta (sim)", f"{res['joint_prob']:.1%}",
+                help=f"Independiente: {res['independent_prob']:.1%} · factor de correlación ×{res['lift']:.2f}")
+    c[1].metric("Momio justo", fmt_american(res["fair_american"]))
+    if "edge_pct" in res:
+        c[2].metric("Edge neto del boleto", f"{res['edge_pct']:+.1f} pp",
+                    help=f"Prob. conjunta − prob. implícita del momio ofrecido ({res['offered_implied']:.1%})")
+        c[3].metric("EV del boleto", f"{res['ev_pct']:+.1f}%")
+    color = {"⚠️": "red", "✅": "green"}.get(res["correlation_label"][:2], "gray")
+    st.badge(res["correlation_label"], color=color)
+    missing = [leg["label"] for leg, x in zip(legs, indicators) if x is None]
+    if missing:
+        st.caption("Sin simulación (tratadas como independientes): " + ", ".join(missing))
+    if res["pairs"]:
+        pairs = pd.DataFrame(res["pairs"]).rename(columns={"leg_a": "Pata A", "leg_b": "Pata B", "corr": "Correlación"})
+        pairs["Alerta"] = np.where(pairs["Correlación"] < -0.05, "⚠️ negativa",
+                                   np.where(pairs["Correlación"] > 0.05, "✅ positiva", "—"))
+        st.dataframe(pairs.drop(columns="game_id"), hide_index=True, width="stretch",
+                     alt="Correlación simulada entre patas del mismo partido",
+                     column_config={"Correlación": st.column_config.NumberColumn(format="%+.2f")})
+        if (pairs["Correlación"] < -0.05).any():
+            st.warning("Hay patas del mismo partido que tienden a excluirse (p. ej. favorito cubre + su RB1 Under "
+                       "yardas): la probabilidad real del boleto es menor que el producto de las patas.")
+
+
+JOURNAL_COLUMN_CONFIG = {
+    "hit_rate": st.column_config.NumberColumn("Acierto", format="percent"),
+    "roi_pct": st.column_config.NumberColumn("ROI %", format="%+.1f"),
+    "avg_clv_pct": st.column_config.NumberColumn("CLV prom. %", format="%+.2f"),
+    "beat_close_pct": st.column_config.NumberColumn("Le gana al cierre %", format="%.0f"),
+    "taken_american": st.column_config.NumberColumn("Momio tomado", format="%+d"),
+    "close_american": st.column_config.NumberColumn("Circa (último)", format="%+d"),
+    "clv_pct": st.column_config.NumberColumn("CLV %", format="%+.2f"),
+    "model_prob": st.column_config.NumberColumn("Prob. modelo", format="percent"),
+    "close_fair_prob": st.column_config.NumberColumn("Circa sin vig", format="percent"),
+}
+
+
+def journal_tables(summary: pd.DataFrame, report: pd.DataFrame) -> None:
+    st.dataframe(summary, hide_index=True, width="stretch", column_config=JOURNAL_COLUMN_CONFIG,
+                 alt="CLV y tasa de acierto por mercado")
+    cols = ["logged_at_utc", "game", "selection", "market_key", "outcome_name", "line", "book", "taken_american",
+            "model_prob", "close_line", "close_american", "close_fair_prob", "close_status", "clv_pct", "outcome",
+            "profit"]
+    with st.expander(f"Picks registrados ({len(report)})"):
+        st.dataframe(report.sort_values("logged_at_utc", ascending=False)[cols], hide_index=True, width="stretch",
+                     column_config=JOURNAL_COLUMN_CONFIG, alt="Detalle de picks registrados")
 
 
 # ======================================================================================

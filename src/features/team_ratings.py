@@ -176,13 +176,124 @@ def build_team_features(con: duckdb.DuckDBPyConnection, windows: Sequence[int] =
     return n
 
 
+# ======================================================================================
+# Defense vs. Position (DvP) -> DuckDB ``defense_vs_position``
+# ======================================================================================
+# What each defense allowed per opportunity to each offensive position over its last
+# ``DVP_WINDOW`` played games, relative to the league rate, shrunk and turned into a moderate
+# multiplier in [DVP_MIN_FACTOR, DVP_MAX_FACTOR] that ``game_sim`` applies to the opposing
+# offense's efficiency. Point-in-time: a game only sees the defense's games strictly before its
+# date, and the league baseline is built from games strictly before that date too.
+DVP_WINDOW = 5
+DVP_WEIGHT = 0.5               # factor = 1 + weight x (shrunk ratio - 1): half of the measured gap
+DVP_MIN_FACTOR = 0.90
+DVP_MAX_FACTOR = 1.10
+DVP_TABLE = "defense_vs_position"
+# metric -> (offensive positions, yards column, opportunities column, shrinkage pseudo-opportunities)
+DVP_METRICS: dict[str, tuple[tuple[str, ...], str, str, float]] = {
+    "qb_pass": (("QB",), "passing_yards", "attempts", 150.0),     # yards per attempt allowed
+    "qb_rush": (("QB",), "rushing_yards", "carries", 25.0),
+    "rb_rush": (("RB", "FB"), "rushing_yards", "carries", 60.0),
+    "rb_rec": (("RB", "FB"), "receiving_yards", "targets", 30.0),
+    "wr_rec": (("WR",), "receiving_yards", "targets", 60.0),
+    "te_rec": (("TE",), "receiving_yards", "targets", 30.0),
+}
+
+
+def defense_game_allowed(con: duckdb.DuckDBPyConnection) -> pd.DataFrame:
+    """Per (defense, played game): yards and opportunities allowed to each DvP metric's positions."""
+    if not _has_table(con, "player_weekly"):
+        return pd.DataFrame()
+    cols = {r[0] for r in con.execute("DESCRIBE player_weekly").fetchall()}
+    season_type = "AND COALESCE(w.season_type, 'REG') IN ('REG', 'POST')" if "season_type" in cols else ""
+    sums = []
+    for m, (pos, yds, opp, _) in DVP_METRICS.items():
+        in_pos = ", ".join(f"'{p}'" for p in pos)
+        y = f"w.{yds}" if yds in cols else "0"       # missing stat column -> no signal (factor 1.0)
+        o = f"w.{opp}" if opp in cols else "0"
+        sums.append(f"SUM(COALESCE({y}, 0)) FILTER (WHERE w.position IN ({in_pos}))::DOUBLE AS y_{m}")
+        sums.append(f"SUM(COALESCE({o}, 0)) FILTER (WHERE w.position IN ({in_pos}))::DOUBLE AS n_{m}")
+    df = con.execute(f"""
+        SELECT s.game_id, s.game_date,
+               CASE WHEN w.team = s.home_team THEN s.away_team ELSE s.home_team END AS team,
+               {', '.join(sums)}
+        FROM player_weekly w JOIN schedules s ON s.game_id = w.game_id
+        WHERE w.team IN (s.home_team, s.away_team) AND s.game_date IS NOT NULL {season_type}
+        GROUP BY ALL""").df()
+    df["game_date"] = pd.to_datetime(df["game_date"])
+    return df.fillna(0.0)
+
+
+def _has_table(con: duckdb.DuckDBPyConnection, table: str) -> bool:
+    return bool(con.execute("SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
+                            [table]).fetchone()[0])
+
+
+def compute_defense_vs_position(con: duckdb.DuckDBPyConnection, window: int = DVP_WINDOW,
+                                weight: float = DVP_WEIGHT) -> pd.DataFrame:
+    """One row per (defense ``team``, scheduled game) incl. upcoming games: for every metric the
+    shrunk ratio vs the league (``dvp_<m>_ratio``) and the clipped factor (``dvp_<m>_factor``)."""
+    metrics = list(DVP_METRICS)
+    out_cols = (["game_id", "game_date", "team", "dvp_games"] + [f"dvp_{m}_ratio" for m in metrics]
+                + [f"dvp_{m}_factor" for m in metrics])
+    allowed = defense_game_allowed(con)
+    sched = con.execute("""
+        SELECT game_id, game_date, home_team AS team FROM schedules WHERE game_date IS NOT NULL
+        UNION ALL SELECT game_id, game_date, away_team FROM schedules WHERE game_date IS NOT NULL""").df()
+    sched["game_date"] = pd.to_datetime(sched["game_date"])
+    if sched.empty:
+        return pd.DataFrame(columns=out_cols)
+    val_cols = [f"{k}_{m}" for m in metrics for k in ("y", "n")]
+    if allowed.empty:
+        out = sched.assign(dvp_games=0)
+        for m in metrics:
+            out[f"dvp_{m}_ratio"], out[f"dvp_{m}_factor"] = 1.0, 1.0
+        return out[out_cols]
+
+    # rolling window per defense (inclusive of each played game), then as-of strictly before
+    a = allowed.sort_values(["team", "game_date", "game_id"]).reset_index(drop=True)
+    roll = a.groupby("team")[val_cols].rolling(window, min_periods=1).sum().reset_index(level=0, drop=True)
+    roll = roll.add_prefix("w_")
+    roll["dvp_games"] = a.groupby("team").cumcount().clip(upper=window - 1) + 1
+    roll["team"], roll["last_date"] = a["team"], a["game_date"]
+    # league baseline: cumulative over all games strictly before each date
+    daily = a.groupby("game_date")[val_cols].sum().sort_index().cumsum().add_prefix("l_").reset_index()
+    daily = daily.rename(columns={"game_date": "league_date"})
+
+    s = sched.sort_values("game_date").reset_index(drop=True)
+    s = pd.merge_asof(s, roll.sort_values("last_date"), left_on="game_date", right_on="last_date", by="team",
+                      allow_exact_matches=False, direction="backward")
+    s = pd.merge_asof(s, daily, left_on="game_date", right_on="league_date", allow_exact_matches=False,
+                      direction="backward")
+    s["dvp_games"] = s["dvp_games"].fillna(0).astype(int)
+    for m in metrics:
+        k = DVP_METRICS[m][3]
+        league = s[f"l_y_{m}"] / s[f"l_n_{m}"].where(s[f"l_n_{m}"] > 0)
+        rate = (s[f"w_y_{m}"].fillna(0) + k * league) / (s[f"w_n_{m}"].fillna(0) + k)
+        ratio = (rate / league).where(league > 0).fillna(1.0)
+        s[f"dvp_{m}_ratio"] = ratio
+        s[f"dvp_{m}_factor"] = (1.0 + weight * (ratio - 1.0)).clip(DVP_MIN_FACTOR, DVP_MAX_FACTOR)
+    return s[out_cols].sort_values(["game_date", "game_id", "team"]).reset_index(drop=True)
+
+
+def build_defense_vs_position(con: duckdb.DuckDBPyConnection, table: str = DVP_TABLE) -> int:
+    df = compute_defense_vs_position(con)
+    df["game_date"] = df["game_date"].dt.date
+    con.register("_dvp_df", df)
+    con.execute(f"CREATE OR REPLACE TABLE {table} AS SELECT * FROM _dvp_df")
+    con.unregister("_dvp_df")
+    logger.info("Wrote %d rows to %s", len(df), table)
+    return len(df)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Build point-in-time team features.")
+    p = argparse.ArgumentParser(description="Build point-in-time team features + defense vs. position.")
     p.add_argument("--db-path", type=Path, default=DEFAULT_DB_PATH)
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     with duckdb.connect(str(args.db_path)) as con:
         build_team_features(con)
+        build_defense_vs_position(con)
     return 0
 
 

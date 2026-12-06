@@ -66,6 +66,7 @@ PLAYER_PROP_MARKETS: tuple[str, ...] = (
     "player_reception_yds",
     "player_receptions",
     "player_reception_longest",
+    "player_rush_reception_yds",
     "player_anytime_td",
     "player_1st_td",
     "player_last_td",

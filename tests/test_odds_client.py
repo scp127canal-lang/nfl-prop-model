@@ -126,7 +126,7 @@ def _db_rows(db_path: Path, sql: str):
 def test_resolve_markets_groups_and_raw_keys():
     assert oc.resolve_markets("main") == ["h2h", "spreads", "totals"]
     allm = oc.resolve_markets("all")
-    assert len(oc.PLAYER_PROP_MARKETS) == 18
+    assert len(oc.PLAYER_PROP_MARKETS) == 19 and "player_rush_reception_yds" in oc.PLAYER_PROP_MARKETS
     for m in ("team_totals", "alternate_spreads", "alternate_totals", "player_sacks", "player_1st_td"):
         assert m in allm
     assert len(allm) == len(set(allm))
