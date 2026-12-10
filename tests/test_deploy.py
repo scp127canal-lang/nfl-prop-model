@@ -163,3 +163,30 @@ def test_export_keeps_latest_depth_chart_and_roster_rows(tmp_path):
         rows = b.execute("SELECT team, gsis_id, depth_rank FROM depth_charts ORDER BY team, depth_rank").fetchall()
         assert rows == [("DET", "DET_QB2", 1), ("DET", "DET_QB", 2), ("GB", "GB_QB", 1)]
         assert "roster_only" in {r[0] for r in b.execute("DESCRIBE player_features").fetchall()}
+
+
+def test_export_keeps_selected_tables_from_existing_dst(tmp_path):
+    """CI rebuilds the source DB without Odds API pulls: raw_odds must survive from the old deploy DB."""
+    src = tmp_path / "full.duckdb"
+    build_db(two_season_league(), src).close()
+    dst = tmp_path / "deploy.duckdb"
+    with duckdb.connect(str(dst)) as prev:
+        prev.execute("CREATE TABLE raw_odds AS SELECT 'evt1' AS event_id, -110 AS price_american")
+    mod = _load_export_module()
+    counts = mod.export(src, dst, max_mb=40, keep_from_dst=["raw_odds", "backtest_bets"])
+    assert counts["raw_odds"] == 1 and "backtest_bets" not in counts     # absent in both: skipped
+    with duckdb.connect(str(dst), read_only=True) as b:
+        assert b.execute("SELECT event_id FROM raw_odds").fetchall() == [("evt1",)]
+    counts = mod.export(src, tmp_path / "fresh.duckdb", max_mb=40, keep_from_dst=["raw_odds"])
+    assert "team_features" in counts                                         # no dst yet: plain export
+
+
+# ---------------------------------------------------------------------------------- CI workflow
+def test_weekly_workflow_can_push_and_never_touches_the_odds_api():
+    wf = (ROOT / ".github" / "workflows" / "weekly-refresh.yml").read_text(encoding="utf-8")
+    assert "permissions:\n  contents: write" in wf
+    assert "pip install -r requirements.txt" in wf and "pytest-asyncio" in wf and "packages.txt" in wf
+    push = wf.index("git push")
+    assert "git pull --rebase" in wf[:push] and wf.rindex("git pull --rebase", 0, push) > wf.index("git commit")
+    assert "--keep-from-dst raw_odds" in wf
+    assert "ODDS_API_KEY" not in wf.replace("no ODDS_API_KEY", "") and "--live" not in wf.replace("no --live", "")

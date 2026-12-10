@@ -323,6 +323,130 @@ def fit_game_model(con: duckdb.DuckDBPyConnection, before: date | pd.Timestamp |
 
 
 # ======================================================================================
+# Fallback: last available week when this week's feature rows are not built yet
+# ======================================================================================
+def _schedule_row(con: duckdb.DuckDBPyConnection, game_id: str) -> dict[str, Any] | None:
+    df = con.execute("SELECT * FROM schedules WHERE game_id = ?", [game_id]).df()
+    return None if df.empty else df.iloc[0].to_dict()
+
+
+def _last_played_before(con: duckdb.DuckDBPyConnection, team: str, gdate: Any) -> Any:
+    r = con.execute("""SELECT MAX(game_date) FROM schedules
+                       WHERE (home_team = ? OR away_team = ?) AND game_date < ?""", [team, team, gdate]).fetchone()
+    return r[0] if r else None
+
+
+def fallback_team_feature_rows(con: duckdb.DuckDBPyConnection, game_id: str,
+                               have: pd.DataFrame | None = None) -> pd.DataFrame:
+    """``build_game_dataset``-shaped rows for ``game_id`` teams missing from ``team_features``.
+
+    Each missing team takes its most recent ``team_features`` row from an earlier date (the last
+    available week, ``game_date < target``: those features are as-of an even earlier point, so no
+    leakage), relabelled to this game: identifiers, home/neutral flags, rest days, the opponent's
+    ``opp_*`` mirror columns and the schedule's market lines. ``have`` holds the rows that already
+    exist for the game (used as the opponent's side). Returns only the rebuilt rows; teams with
+    no earlier row at all are left out."""
+    s = _schedule_row(con, game_id)
+    if s is None:
+        return pd.DataFrame()
+    gdate = pd.Timestamp(s["game_date"]).date()
+    have = have if have is not None else pd.DataFrame(columns=["team"])
+    teams = {s["home_team"]: s["away_team"], s["away_team"]: s["home_team"]}
+    built: dict[str, dict[str, Any]] = {}
+    for team, opp in teams.items():
+        if team in set(have["team"]):
+            continue
+        src = con.execute("""SELECT * FROM team_features WHERE team = ? AND game_date < ?
+                             ORDER BY game_date DESC LIMIT 1""", [team, gdate]).df()
+        if src.empty:
+            continue
+        row = src.iloc[0].to_dict()
+        last = _last_played_before(con, team, gdate)
+        rest = s.get("home_rest" if team == s["home_team"] else "away_rest")
+        if rest is None or pd.isna(rest):
+            rest = (gdate - pd.Timestamp(last).date()).days if last is not None else 7
+        row.update({"season": s["season"], "week": s["week"], "game_type": s.get("game_type", row.get("game_type")),
+                    "game_id": game_id, "game_date": gdate, "opponent": opp, "is_home": team == s["home_team"],
+                    "is_neutral": str(s.get("location") or "").lower() == "neutral",
+                    "rest_days": float(rest), "last_played_date": last,
+                    "features_source_week": int(src.iloc[0]["week"]),
+                    "features_source_season": int(src.iloc[0]["season"]), "features_fallback": True})
+        built[team] = row
+        logger.info("team_features fallback: %s %s uses its %s week-%s row", game_id, team,
+                    row["features_source_season"], row["features_source_week"])
+    if not built:
+        return pd.DataFrame()
+    own = dict(built)
+    for r in have.to_dict("records"):
+        own.setdefault(r["team"], r)
+    for team, row in built.items():
+        o = own.get(teams[team])
+        if o is None:
+            continue
+        for col in list(row):
+            if col.startswith("opp_") and col.removeprefix("opp_") in o:
+                row[col] = o[col.removeprefix("opp_")]
+        row["opp_rest_days"] = o.get("rest_days", row.get("opp_rest_days"))
+        row["rest_advantage"] = row["rest_days"] - float(row["opp_rest_days"])
+    out = pd.DataFrame(list(built.values()))
+    sign = np.where(out["team"] == s["home_team"], 1.0, -1.0)
+    spread, total = s.get("spread_line"), s.get("total_line")
+    spread = np.nan if spread is None or pd.isna(spread) else float(spread)
+    total = np.nan if total is None or pd.isna(total) else float(total)
+    out["team_spread"] = sign * spread
+    out["total_line"] = total
+    out["implied_points"] = (total + out["team_spread"]) / 2
+    for c in ("points", "opp_points"):
+        out[c] = np.nan
+    return out
+
+
+def _latest_team_game_rows(con: duckdb.DuckDBPyConnection, team: str, gdate: Any, select: str) -> pd.DataFrame:
+    """``player_features`` rows (``select`` list) of ``team``'s last game with features before
+    ``gdate``, minus players whose own latest row before ``gdate`` is for another team (traded / cut)."""
+    return con.execute(f"""
+        WITH src AS (SELECT game_id FROM player_features WHERE team = ? AND game_date < ?
+                     ORDER BY game_date DESC LIMIT 1),
+             latest AS (SELECT gsis_id, team AS latest_team FROM player_features WHERE game_date < ?
+                        QUALIFY ROW_NUMBER() OVER (PARTITION BY gsis_id ORDER BY game_date DESC) = 1)
+        SELECT {select}, week AS features_source_week, season AS features_source_season
+        FROM player_features JOIN latest USING (gsis_id)
+        WHERE game_id = (SELECT game_id FROM src) AND team = ? AND latest_team = ? AND eligible""",
+                       [team, gdate, gdate, team, team]).df()
+
+
+def player_feature_rows(con: duckdb.DuckDBPyConnection, game_id: str, select: str = "*") -> pd.DataFrame:
+    """Eligible ``player_features`` rows for ``game_id``; a team with no row for this game (its
+    week not built yet) gets its players from its last available week, relabelled to this game
+    (``game_id`` / ``game_date`` / ``week``) with ``features_fallback`` = True. Point-in-time: the
+    source rows are dated before the game."""
+    direct = con.execute(f"SELECT {select} FROM player_features WHERE game_id = ? AND eligible", [game_id]).df()
+    direct["features_fallback"] = False
+    s = _schedule_row(con, game_id)
+    if s is None:
+        return direct
+    have = set(direct["team"]) if "team" in direct else set()
+    gdate = pd.Timestamp(s["game_date"]).date()
+    parts = [direct]
+    for team in (s["home_team"], s["away_team"]):
+        if team in have:
+            continue
+        fb = _latest_team_game_rows(con, team, gdate, select)
+        if fb.empty:
+            continue
+        logger.info("player_features fallback: %s %s uses its %s week-%s rows (%d players)", game_id, team,
+                    fb["features_source_season"].iloc[0], fb["features_source_week"].iloc[0], len(fb))
+        for col, val in (("game_id", game_id), ("game_date", gdate), ("week", s["week"]), ("season", s["season"]),
+                         ("opponent", s["away_team"] if team == s["home_team"] else s["home_team"])):
+            if col in fb:
+                fb[col] = val
+        fb["features_fallback"] = True
+        parts.append(fb)
+    parts = [p for p in parts if not p.empty]
+    return pd.concat(parts, ignore_index=True) if len(parts) > 1 else (parts[0] if parts else direct)
+
+
+# ======================================================================================
 # Inputs for one game
 # ======================================================================================
 @dataclass
@@ -352,11 +476,10 @@ def load_players(con: duckdb.DuckDBPyConnection, game_id: str) -> pd.DataFrame:
            "depth_rank": "NULL::DOUBLE", "target_share_ewm3": "NULL::DOUBLE", "target_share_ewm5": "NULL::DOUBLE",
            "carry_share_ewm3": "NULL::DOUBLE", "carry_share_ewm5": "NULL::DOUBLE", "roster_valid": "TRUE"}
     extra = ", ".join(f"{c if c in have else d} AS {c}" for c, d in opt.items())
-    pf = con.execute(f"""
-        SELECT gsis_id, player_name, team, position, game_date, is_out, injury_status,
-               target_share_ewm3_adj, target_share_ewm5_adj, carry_share_ewm3_adj, carry_share_ewm5_adj,
-               snap_share_ewm5, rz_targets_ewm5, rz_carries_ewm5, prior_games, {extra}
-        FROM player_features WHERE game_id = ? AND eligible""", [game_id]).df()
+    pf = player_feature_rows(con, game_id, f"""
+        gsis_id, player_name, team, position, game_date, is_out, injury_status,
+        target_share_ewm3_adj, target_share_ewm5_adj, carry_share_ewm3_adj, carry_share_ewm5_adj,
+        snap_share_ewm5, rz_targets_ewm5, rz_carries_ewm5, prior_games, {extra}""")
     if pf.empty:
         raise ValueError(f"No eligible players in player_features for {game_id}")
     gdate = pd.to_datetime(pf["game_date"].iloc[0]).date()
@@ -1096,6 +1219,10 @@ def game_inputs(con: duckdb.DuckDBPyConnection, game_id: str, model: GameModel |
     devigged live odds."""
     gd = build_game_dataset(con)
     rows = gd[gd["game_id"] == game_id].copy()
+    if len(rows) < 2:   # this week's team_features not built yet: use each team's last available week
+        fb = fallback_team_feature_rows(con, game_id, rows)
+        if not fb.empty:
+            rows = fb if rows.empty else pd.concat([rows, fb], ignore_index=True)
     if len(rows) != 2:
         raise ValueError(f"game {game_id!r} not found in team_features/schedules")
     gdate = pd.to_datetime(rows["game_date"].iloc[0])

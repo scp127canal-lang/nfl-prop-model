@@ -186,6 +186,7 @@ def depth_players(con: duckdb.DuckDBPyConnection, today: pd.Timestamp | None = N
         WHERE f.eligible AND f.position IN ('QB', 'RB', 'FB', 'WR', 'TE')
         QUALIFY ROW_NUMBER() OVER (PARTITION BY f.gsis_id ORDER BY f.game_date) = 1""",
                      [(today - pd.Timedelta(days=1)).date(), (today + pd.Timedelta(days=days)).date()]).df()
+    df = _with_fallback_teams(con, df, today, days, unplayed, extra)
     if df.empty:
         return pd.DataFrame(columns=cols)
     df["is_out"] = df["is_out"].fillna(False).astype(bool)
@@ -197,6 +198,34 @@ def depth_players(con: duckdb.DuckDBPyConnection, today: pd.Timestamp | None = N
     order = {"QB": 0, "RB": 1, "WR": 2, "TE": 3, "FB": 4}
     df = df.assign(_o=df["position"].map(order)).sort_values(["team", "_o", "depth_rank", "player_name"])
     return df.drop(columns="_o").reset_index(drop=True)[cols]
+
+
+def _with_fallback_teams(con: duckdb.DuckDBPyConnection, df: pd.DataFrame, today: pd.Timestamp, days: int,
+                        unplayed: str, extra: str) -> pd.DataFrame:
+    """Add slate teams whose upcoming game has no ``player_features`` rows yet, using their last
+    available week (``game_sim.player_feature_rows``)."""
+    slate = con.execute(f"""
+        WITH tg AS (SELECT game_id, game_date, home_team AS team, away_team || ' @ ' || home_team AS game
+                    FROM schedules WHERE TRUE {unplayed}
+                    UNION ALL SELECT game_id, game_date, away_team, away_team || ' @ ' || home_team
+                    FROM schedules WHERE TRUE {unplayed})
+        SELECT team, game_id, game FROM tg WHERE game_date BETWEEN ? AND ?
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY team ORDER BY game_date, game_id) = 1""",
+                        [(today - pd.Timedelta(days=1)).date(), (today + pd.Timedelta(days=days)).date()]).df()
+    missing = slate[~slate["team"].isin(set(df["team"]))]
+    parts = [df]
+    for gid, g in missing.groupby("game_id"):
+        fb = gs.player_feature_rows(con, gid, "gsis_id, player_name, position, team, game_id, game_date, "
+                                              f"injury_status, is_out, {extra}")
+        fb = fb[fb["features_fallback"] & fb["team"].isin(set(g["team"]))
+                & fb["position"].isin(["QB", "RB", "FB", "WR", "TE"])]
+        if not fb.empty:
+            parts.append(fb.assign(game=g["game"].iloc[0])[df.columns])
+    parts = [p for p in parts if not p.empty]
+    if len(parts) <= 1:
+        return parts[0] if parts else df
+    out = pd.concat(parts, ignore_index=True)
+    return out.drop_duplicates("gsis_id", keep="first").reset_index(drop=True)
 
 
 def depth_spec(inactive: Sequence[str], default_out: Sequence[str], starting_qbs: dict[str, str],
@@ -867,6 +896,12 @@ def explorer_games(con: duckdb.DuckDBPyConnection, include_past: bool = False,
     df = con.execute("""
         SELECT s.game_id, s.season, s.week, s.game_date, s.home_team, s.away_team, s.home_score
         FROM schedules s WHERE s.game_id IN (SELECT DISTINCT game_id FROM player_features)
+           -- unplayed game whose week isn't built yet: simulatable from each team's last available week
+           OR (s.home_score IS NULL
+               AND EXISTS (SELECT 1 FROM player_features f WHERE f.team = s.home_team AND f.game_date < s.game_date)
+               AND EXISTS (SELECT 1 FROM player_features f WHERE f.team = s.away_team AND f.game_date < s.game_date)
+               AND EXISTS (SELECT 1 FROM team_features t WHERE t.team = s.home_team AND t.game_date < s.game_date)
+               AND EXISTS (SELECT 1 FROM team_features t WHERE t.team = s.away_team AND t.game_date < s.game_date))
         ORDER BY s.game_date, s.game_id""").df()
     df["game_date"] = pd.to_datetime(df["game_date"])
     if not include_past:

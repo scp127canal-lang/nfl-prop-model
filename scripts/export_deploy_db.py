@@ -38,6 +38,7 @@ import argparse
 import logging
 import sys
 from pathlib import Path
+from typing import Sequence
 
 import duckdb
 
@@ -97,7 +98,10 @@ def validate_player_rosters(con: duckdb.DuckDBPyConnection, table: str = "main.p
     return int(n + orphans)
 
 
-def export(src: Path = DEFAULT_SRC, dst: Path = DEFAULT_DST, max_mb: float = DEFAULT_MAX_MB) -> dict[str, int]:
+def export(src: Path = DEFAULT_SRC, dst: Path = DEFAULT_DST, max_mb: float = DEFAULT_MAX_MB,
+           keep_from_dst: Sequence[str] = ()) -> dict[str, int]:
+    """``keep_from_dst``: tables copied from the *existing* ``dst`` instead of ``src`` (when ``dst``
+    has them), e.g. ``raw_odds`` / backtests in CI, whose freshly built source DB never pulled odds."""
     src, dst = Path(src), Path(dst)
     if not src.exists():
         raise FileNotFoundError(f"Source DB not found: {src}")
@@ -117,7 +121,20 @@ def export(src: Path = DEFAULT_SRC, dst: Path = DEFAULT_DST, max_mb: float = DEF
         if missing:
             raise RuntimeError(f"Source DB lacks required tables: {sorted(missing)}")
 
+        kept: set[str] = set()
+        if keep_from_dst and dst.exists():
+            con.execute(f"ATTACH '{dst.as_posix()}' AS prev (READ_ONLY)")
+            prev = _tables(con, "prev")
+            for t in keep_from_dst:
+                if t in prev:
+                    con.execute(f'CREATE TABLE main."{t}" AS SELECT * FROM prev."{t}"')
+                    kept.add(t)
+                    logger.info("kept %s from the existing %s", t, dst.name)
+            con.execute("DETACH prev")
+
         for t in FULL_TABLES:
+            if t in kept:
+                continue
             if t not in have:
                 logger.warning("skipping %s (not in source DB)", t)
                 continue
@@ -172,9 +189,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--src", type=Path, default=DEFAULT_SRC)
     p.add_argument("--dst", type=Path, default=DEFAULT_DST)
     p.add_argument("--max-mb", type=float, default=DEFAULT_MAX_MB)
+    p.add_argument("--keep-from-dst", default="",
+                   help="Comma list of tables to carry over from the existing --dst (e.g. raw_odds,backtest_results).")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    counts = export(args.src, args.dst, args.max_mb)
+    keep = [t.strip() for t in args.keep_from_dst.split(",") if t.strip()]
+    counts = export(args.src, args.dst, args.max_mb, keep_from_dst=keep)
     for t, n in sorted(counts.items()):
         print(f"  {t:<20} {n:>9,} rows")
     print(f"{args.dst}  {args.dst.stat().st_size / 1e6:.1f} MB")

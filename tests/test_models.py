@@ -601,3 +601,75 @@ def test_reactivating_listed_player_and_spec_scoping(depth_con):
     assert res.adjustments["GB"]["missing_starter_factor"] == 1.0
     ov = gs.depth_overrides(gs.load_players(depth_con, gid), inactive=["DET_WR1", "GB_WR1"])
     assert "DET_WR1" not in ov and ov["GB_WR1"] == {"active": False}
+
+
+# ======================================================================================
+# Fallback to the last available week when this week's feature rows are not built yet
+# ======================================================================================
+@pytest.fixture(scope="module")
+def gap_con(tmp_path_factory):
+    """Same league, but the upcoming week's team_features / player_features rows are missing."""
+    c = build_db(enrich(LEAGUE), tmp_path_factory.mktemp("gap") / "gap.duckdb")
+    c.execute("DELETE FROM team_features WHERE week = ?", [UPCOMING_WEEK])
+    c.execute("DELETE FROM player_features WHERE week = ?", [UPCOMING_WEEK])
+    yield c
+    c.close()
+
+
+def test_game_inputs_fall_back_to_last_available_week(gap_con, con, upcoming_game):
+    assert gap_con.execute("SELECT COUNT(*) FROM team_features WHERE game_id = ?", [upcoming_game]).fetchone()[0] == 0
+    params, model = gs.game_inputs(gap_con, upcoming_game)
+    home, away = gap_con.execute("SELECT home_team, away_team FROM schedules WHERE game_id = ?",
+                                 [upcoming_game]).fetchall()[0]
+    assert set(params) == {home, away}
+    gdate = pd.Timestamp(gap_con.execute("SELECT game_date FROM schedules WHERE game_id = ?",
+                                         [upcoming_game]).fetchone()[0])
+    assert model.trained_through < gdate                       # still point-in-time
+    fb = gs.fallback_team_feature_rows(gap_con, upcoming_game)
+    assert fb["features_fallback"].all() and (fb["features_source_week"] < UPCOMING_WEEK).all()
+    assert (fb["game_id"] == upcoming_game).all() and set(fb["team"]) == {home, away}
+    for _, r in fb.iterrows():                                  # opp_* mirror the opponent's own row
+        o = fb[fb["team"] == r["opponent"]].iloc[0]
+        assert r["opp_off_epa_per_dropback_5"] == pytest.approx(o["off_epa_per_dropback_5"], nan_ok=True)
+    full, _ = gs.game_inputs(con, upcoming_game)               # close to the fully built week
+    for t in params:
+        assert abs(params[t].pred_points - full[t].pred_points) < 6
+
+
+def test_partial_week_only_rebuilds_the_missing_team(con, upcoming_game):
+    have = gs.build_game_dataset(con)
+    have = have[have["game_id"] == upcoming_game].iloc[:1]
+    fb = gs.fallback_team_feature_rows(con, upcoming_game, have)
+    assert len(fb) == 1 and fb["team"].iloc[0] != have["team"].iloc[0]
+    assert fb["opponent"].iloc[0] == have["team"].iloc[0]
+
+
+def test_players_fall_back_and_game_simulates(gap_con, upcoming_game):
+    players = gs.load_players(gap_con, upcoming_game)
+    assert len(players["team"].unique()) == 2
+    assert players["features_fallback"].all()
+    assert (players["features_source_week"] < UPCOMING_WEEK).all()
+    gdate = gap_con.execute("SELECT game_date FROM schedules WHERE game_id = ?", [upcoming_game]).fetchone()[0]
+    assert (pd.to_datetime(players["game_date"]).dt.date == gdate).all()
+    res = gs.simulate_game(upcoming_game, con=gap_con, seed=1, n_trials=2_000)
+    assert set(res.teams) == set(players["team"])
+    assert res.stats
+
+
+def test_direct_rows_win_over_fallback(con, upcoming_game):
+    rows = gs.player_feature_rows(con, upcoming_game, "gsis_id, team, week")
+    assert not rows["features_fallback"].any() and (rows["week"] == UPCOMING_WEEK).all()
+
+
+def test_app_loaders_list_fallback_games_and_players(gap_con, upcoming_game):
+    from src.app import state
+    gdate = pd.Timestamp(gap_con.execute("SELECT game_date FROM schedules WHERE game_id = ?",
+                                         [upcoming_game]).fetchone()[0])
+    games = state.explorer_games(gap_con, today=gdate - pd.Timedelta(days=2))
+    assert upcoming_game in set(games["game_id"])
+    slate = state.depth_players(gap_con, today=gdate - pd.Timedelta(days=2))
+    home, away = gap_con.execute("SELECT home_team, away_team FROM schedules WHERE game_id = ?",
+                                 [upcoming_game]).fetchall()[0]
+    mine = slate[slate["game_id"] == upcoming_game]
+    assert {home, away} <= set(mine["team"])
+    assert mine["gsis_id"].is_unique
