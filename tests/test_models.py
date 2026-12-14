@@ -160,7 +160,24 @@ def test_result_shapes_and_types(sim):
         assert set(np.unique(stats["first_td"])) <= {0, 1}
 
 
-def test_team_totals_are_consistent(sim):
+@pytest.fixture(scope="module")
+def raw_sim(con, upcoming_game):
+    """Uncalibrated (identity) sim: the starting QB takes every pass."""
+    return gs.simulate_game(upcoming_game, con=con, seed=42, calibration={})
+
+
+def test_calibrated_qb_keeps_his_share_of_team_passing(sim, raw_sim):
+    share = gs.STAT_CALIBRATION_FACTORS.get("qb_attempt_share", 1.0)
+    for team, t in sim.teams.items():
+        qb = [p for p in _team_players(sim, team) if "pass_yds" in sim.stats[p]][0]
+        team_comp = sum(sim.stats[p]["receptions"] for p in _team_players(sim, team))
+        assert (sim.get(qb, "pass_completions") <= t["targets"]).all()
+        assert sim.get(qb, "pass_attempts").mean() == pytest.approx(share * raw_sim.get(qb, "pass_attempts").mean(), rel=0.03)
+        assert sim.get(qb, "pass_completions").mean() <= team_comp.mean() + 1   # + 'other' receivers
+
+
+def test_team_totals_are_consistent(raw_sim):
+    sim = raw_sim
     for team, t in sim.teams.items():
         players = _team_players(sim, team)
         qbs = [p for p in players if "pass_yds" in sim.stats[p]]
@@ -233,6 +250,49 @@ def test_negative_binomial_moments():
     x = gs._nb(rng, np.full(400_000, mu), k)
     assert x.mean() == pytest.approx(mu, rel=0.01)
     assert x.var() == pytest.approx(mu + mu ** 2 / k, rel=0.03)
+
+
+def test_gamma_poisson_keeps_mean_and_raises_variance():
+    rng = np.random.default_rng(3)
+    lam, alpha, n = 1.6, 0.25, 400_000
+    nb = gs.gamma_poisson(rng, lam, alpha, n)
+    po = gs.gamma_poisson(rng, lam, 0.0, n)
+    assert nb.mean() == pytest.approx(lam, rel=0.01)
+    assert po.mean() == pytest.approx(lam, rel=0.01)
+    assert nb.var() == pytest.approx(lam + alpha * lam ** 2, rel=0.03)
+    assert nb.var() > po.var() * 1.2
+    assert (nb == 0).mean() > (po == 0).mean() and (nb >= 3).mean() > (po >= 3).mean()   # fatter tails
+
+
+def test_td_alpha_in_simulator_keeps_mean_and_widens_pass_tds():
+    params = {"AAA": _params("AAA"), "BBB": _params("BBB")}
+    base = gs.simulate(_players(), params, n_trials=N, seed=4)
+    nb = gs.simulate(_players(), params, n_trials=N, seed=4, td_alpha=0.25)
+    a, b = base.get("AAA_QB", "pass_tds"), nb.get("AAA_QB", "pass_tds")
+    assert b.mean() == pytest.approx(a.mean(), rel=0.05)
+    assert b.var() > a.var() * 1.1
+    assert gs.TD_DISPERSION_ALPHA == 0.0   # off by default: real NFL TDs are not overdispersed
+
+
+def test_pace_multiplier_formula_and_bounds():
+    assert gs.pace_multiplier(44.5) == pytest.approx(1.0)
+    assert gs.pace_multiplier(51.5) == pytest.approx(1.084)
+    assert gs.pace_multiplier(41.5) == pytest.approx(0.964)
+    assert gs.pace_multiplier(70.0) == 1.15 and gs.pace_multiplier(20.0) == 0.88
+    assert gs.pace_multiplier(None) == 1.0 and gs.pace_multiplier(float("nan")) == 1.0
+
+
+def test_high_market_total_raises_pass_tds_and_receptions():
+    """Same team points; 51.5 vs 41.5 total tilts the mix toward passing (points stay anchored)."""
+    def run(total):
+        params = {t: _params(t, market_total=total) for t in ("AAA", "BBB")}
+        return gs.simulate(_players(), params, n_trials=N, seed=5)
+    hi, lo = run(51.5), run(41.5)
+    assert hi.get("AAA_QB", "pass_tds").mean() > lo.get("AAA_QB", "pass_tds").mean() * 1.08
+    assert hi.get("AAA_WR1", "receptions").mean() > lo.get("AAA_WR1", "receptions").mean()
+    assert hi.get("AAA_QB", "pass_attempts").mean() > lo.get("AAA_QB", "pass_attempts").mean()
+    assert hi.teams["AAA"]["points"].mean() == pytest.approx(lo.teams["AAA"]["points"].mean(), rel=0.02)
+    assert hi.teams["AAA"]["pace_multiplier"][0] == pytest.approx(1.084)
 
 
 @pytest.mark.parametrize("allocation", ["constrained", "independent_nb"])
@@ -673,3 +733,68 @@ def test_app_loaders_list_fallback_games_and_players(gap_con, upcoming_game):
     mine = slate[slate["game_id"] == upcoming_game]
     assert {home, away} <= set(mine["team"])
     assert mine["gsis_id"].is_unique
+
+
+# ======================================================================================
+# Stat calibration factors
+# ======================================================================================
+def test_concentrate_shares_keeps_total_and_favours_leaders():
+    s = np.array([0.40, 0.30, 0.15, 0.05, 0.0])
+    same = gs.concentrate_shares(s, 1.0, 0.9)
+    assert same == pytest.approx(s * 0.9 / s.sum())                  # gamma 1 = proportional rescale
+    c = gs.concentrate_shares(s, 1.5, 0.9)
+    assert c.sum() == pytest.approx(0.9)
+    assert c[0] > same[0] and c[3] < same[3] and c[4] == 0.0
+    assert list(np.argsort(c)) == list(np.argsort(s))                 # order preserved
+
+
+def test_apply_calibration_scales_inputs_and_rejects_unknown_keys():
+    params = {"AAA": _params("AAA"), "BBB": _params("BBB")}
+    pl = _players()
+    out = gs.apply_calibration(pl, params, {"plays": 1.05, "pass_rate": 1.02, "catch_rate": 1.1, "ypr": 0.9,
+                                            "ypc": 1.2, "carry_concentration": 1.5})
+    assert params["AAA"].pred_plays == pytest.approx(63.0 * 1.05)
+    assert params["AAA"].pred_pass_rate == pytest.approx(0.58 * 1.02)
+    assert out["ypr"].to_numpy() == pytest.approx(pl["ypr"].to_numpy() * 0.9)
+    assert out["ypc"].to_numpy() == pytest.approx(pl["ypc"].to_numpy() * 1.2)
+    assert out["catch_rate"].to_numpy() == pytest.approx(np.clip(pl["catch_rate"].to_numpy() * 1.1, 0.05, 0.97))
+    assert gs.apply_calibration(pl, {"AAA": _params("AAA")}, {})["ypr"].equals(pl["ypr"])   # {} = identity
+    with pytest.raises(ValueError):
+        gs.apply_calibration(pl, params, {"rec_yds": 1.1})
+
+
+def test_load_players_carry_concentration_moves_volume_to_lead_back(con, upcoming_game):
+    base = gs.load_players(con, upcoming_game, {})
+    conc = gs.load_players(con, upcoming_game, {"carry_concentration": 2.0, "target_concentration": 1.5})
+    for team in base["team"].unique():
+        b, c = base[base["team"] == team].set_index("gsis_id"), conc[conc["team"] == team].set_index("gsis_id")
+        for col in ("carry_share", "target_share"):
+            assert c[col].sum() == pytest.approx(b[col].sum())                     # team total unchanged
+            nq = b.index[(b["position"] != "QB") & (b[col] > 0)]
+            lead = b.loc[nq, col].idxmax()
+            assert c.at[lead, col] >= b.at[lead, col]
+        qb = b.index[b["position"] == "QB"]
+        assert c.loc[qb, "carry_share"].to_numpy() == pytest.approx(b.loc[qb, "carry_share"].to_numpy())
+
+
+def test_calibrated_game_stays_internally_consistent(con, upcoming_game):
+    cal = {"carry_concentration": 1.6, "target_concentration": 1.3, "ypr": 1.05, "ypc": 1.04}
+    raw = gs.simulate_game(upcoming_game, con=con, seed=3, n_trials=3000, calibration={})
+    res = gs.simulate_game(upcoming_game, con=con, seed=3, n_trials=3000, calibration=cal)
+    for t, d in res.teams.items():
+        ids = [p for p in res.stats if res.players.set_index("gsis_id").at[p, "team"] == t]
+        qb = [p for p in ids if "pass_yds" in res.stats[p]][0]
+        others = d["targets"] - sum(res.get(p, "targets") for p in ids)              # 'other' bucket
+        assert (others >= 0).all()
+        assert (res.get(qb, "pass_yds") >= sum(res.get(p, "reception_yds") for p in ids) - 1e-9).all()
+        # TDs and points are untouched by volume calibration: same team scoring as the raw sim
+        assert d["points"].mean() == pytest.approx(raw.teams[t]["points"].mean(), rel=0.03)
+        assert d["carries"].mean() == pytest.approx(raw.teams[t]["carries"].mean(), rel=0.03)
+
+
+def test_default_calibration_is_used_when_none(con, upcoming_game, monkeypatch):
+    monkeypatch.setattr(gs, "STAT_CALIBRATION_FACTORS", {"ypc": 1.5})
+    a = gs.simulate_game(upcoming_game, con=con, seed=4, n_trials=2000)
+    b = gs.simulate_game(upcoming_game, con=con, seed=4, n_trials=2000, calibration={})
+    rb = max(b.stats, key=lambda p: b.get(p, "rush_attempts").mean())
+    assert a.get(rb, "rush_yds").mean() > b.get(rb, "rush_yds").mean() * 1.2

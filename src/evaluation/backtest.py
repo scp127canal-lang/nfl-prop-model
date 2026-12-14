@@ -113,7 +113,8 @@ def p_over(x: np.ndarray, line: float) -> tuple[float, float]:
 def team_params_from_model(model: gs.GameModel, rows: pd.DataFrame) -> dict[str, gs.TeamParams]:
     pred = model.predict(rows)
     out = {}
-    for _, r in pred.iterrows():
+    for idx, r in pred.iterrows():
+        tot = rows.at[idx, "total_line"] if "total_line" in rows else np.nan
         out[r["team"]] = gs.TeamParams(
             team=r["team"], pred_points=float(r["pred_points"]), pred_plays=float(r["pred_plays"]),
             pred_pass_rate=float(r["pred_pass_rate"]), sd_plays=model.resid["sd_plays"],
@@ -121,7 +122,7 @@ def team_params_from_model(model: gs.GameModel, rows: pd.DataFrame) -> dict[str,
             beta_pass_rate=model.resid["beta_pass_rate"], sack_rate=model.league["sack_rate"],
             scramble_rate=model.league["scramble_rate"], target_rate=model.league["target_rate"],
             int_rate=model.league["int_rate"], pass_td_share=model.league["pass_td_share"],
-            sd_points=model.resid.get("sd_points"))
+            sd_points=model.resid.get("sd_points"), market_total=float(tot) if pd.notna(tot) else None)
     return out
 
 

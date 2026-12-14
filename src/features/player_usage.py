@@ -12,7 +12,8 @@ come from two sources:
 Point-in-time guarantee
 -----------------------
 Per-game stats are first computed per player-game. Exponentially weighted averages (span 3 and
-5) are then taken over each player's own game sequence, and each row picks up the EWMA state
+5) -- of usage shares (target / carry / snap share ...) and raw volume (``targets_per_game``,
+``pass_attempts``), never full-season means -- are then taken over each player's own game sequence, and each row picks up the EWMA state
 from the player's latest game **strictly before** the row's ``game_date`` (``merge_asof`` with
 ``allow_exact_matches=False``). Same-game stats never reach that game's features. The only
 inputs about the current game are the schedule and that week's injury report, both published
@@ -67,7 +68,15 @@ DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "nfl_model.duckdb"
 
 SPANS: tuple[int, ...] = (3, 5)
 ELIGIBLE_LOOKBACK_GAMES = 6
-OUT_STATUSES = ("Out",)
+OUT_STATUSES = ("Out", "Doubtful")   # 2023-26: Doubtful players played 1 of 157 games
+# An eligible player with no injury designation who has missed this many of his team's *played*
+# (ingested) games since his last appearance, and was not on the injury report for the team's
+# previous game, is treated as out. Such unreported absences are IR stints (IR drops players from
+# the report) and healthy scratches: 2023-26 volume-weighted play rates were 30% after 1 missed
+# game, 11% after 2, 7% after 3. Players returning from a *reported* injury came back 61-72% of
+# the time and stay active; Questionable players (~55%) too.
+MISSED_GAMES_OUT = 1
+ABSENCE_LABEL = "Sin jugar ({n} partido(s) del equipo)"
 TOP_N = 2
 SAME_GROUP_WEIGHT = 2.0        # vacated targets flow preferentially to the same position group
 PARTICIPATION_MIN_COVERAGE = 0.8
@@ -103,6 +112,9 @@ SHARE_METRICS = ("snap_share", "route_participation", "target_share", "air_yards
                  "rz_targets", "rz_carries", "rz_touches", "routes_from_participation")
 # EWMA ratio metrics: name -> (numerator, denominator)
 RATIO_METRICS = {"yprr": ("rec_yards", "routes"), "ryoe_per_carry": ("ryoe", "designed_carries")}
+# Per-game raw volume averaged with EWMA (-> ``targets_per_game_ewm{span}``, ``pass_attempts_ewm{span}``):
+# recent workload in absolute terms, alongside the shares above.
+VOLUME_METRICS = {"targets": "targets_per_game", "pass_attempts": "pass_attempts"}
 
 
 def _table_exists(con: duckdb.DuckDBPyConnection, table: str) -> bool:
@@ -155,7 +167,7 @@ def expected_rush_yards_sql() -> str:
 # --------------------------------------------------------------------------------------
 # Per player-game stats
 # --------------------------------------------------------------------------------------
-def player_game_stats_sql(has_participation: bool) -> str:
+def player_game_stats_sql(has_participation: bool, has_passer: bool = True) -> str:
     part_ctes = """
     part AS (
         SELECT game_id, CAST(play_id AS DOUBLE) AS play_id, offense_players
@@ -174,6 +186,14 @@ def player_game_stats_sql(has_participation: bool) -> str:
     part_cov AS (SELECT NULL::VARCHAR AS game_id, NULL::VARCHAR AS team, NULL::BIGINT AS part_dropbacks WHERE FALSE),
     routes AS (SELECT NULL::VARCHAR AS game_id, NULL::VARCHAR AS team, NULL::VARCHAR AS gsis_id,
                       NULL::BIGINT AS routes_part WHERE FALSE),"""
+    pass_cte = """
+    passing AS (
+        SELECT game_id, posteam AS team, passer_player_id AS gsis_id, COUNT(*) AS pass_attempts
+        FROM base WHERE pass_attempt = 1 AND COALESCE(sack, 0) = 0 AND passer_player_id IS NOT NULL
+        GROUP BY ALL
+    ),""" if has_passer else """
+    passing AS (SELECT NULL::VARCHAR AS game_id, NULL::VARCHAR AS team, NULL::VARCHAR AS gsis_id,
+                       NULL::BIGINT AS pass_attempts WHERE FALSE),"""
     return f"""
     WITH base AS (
         SELECT * FROM pbp
@@ -210,6 +230,7 @@ def player_game_stats_sql(has_participation: bool) -> str:
         WHERE b.rush_attempt = 1 AND b.rusher_player_id IS NOT NULL
         GROUP BY ALL
     ),
+    {pass_cte}
     snaps AS (
         SELECT game_id, team, gsis_id, MAX(offense_snaps) AS offense_snaps, MAX(offense_pct) AS offense_pct
         FROM snap_counts WHERE gsis_id IS NOT NULL GROUP BY ALL
@@ -217,6 +238,7 @@ def player_game_stats_sql(has_participation: bool) -> str:
     keys AS (
         SELECT game_id, team, gsis_id FROM rec
         UNION SELECT game_id, team, gsis_id FROM rush
+        UNION SELECT game_id, team, gsis_id FROM passing
         UNION SELECT game_id, team, gsis_id FROM snaps WHERE offense_snaps > 0
     ),
     pos AS (
@@ -233,6 +255,7 @@ def player_game_stats_sql(has_participation: bool) -> str:
            COALESCE(rec.rz_targets, 0) AS rz_targets, COALESCE(rec.rz_receptions, 0) AS rz_receptions,
            COALESCE(rush.carries, 0) AS carries, COALESCE(rush.rz_carries, 0) AS rz_carries,
            COALESCE(rush.designed_carries, 0) AS designed_carries, COALESCE(rush.ryoe, 0) AS ryoe,
+           COALESCE(passing.pass_attempts, 0) AS pass_attempts,
            sn.offense_snaps, sn.offense_pct,
            pc.part_dropbacks, r.routes_part
     FROM keys k
@@ -240,6 +263,7 @@ def player_game_stats_sql(has_participation: bool) -> str:
     JOIN team_game tg ON tg.game_id = k.game_id AND tg.team = k.team
     LEFT JOIN rec ON rec.game_id = k.game_id AND rec.team = k.team AND rec.gsis_id = k.gsis_id
     LEFT JOIN rush ON rush.game_id = k.game_id AND rush.team = k.team AND rush.gsis_id = k.gsis_id
+    LEFT JOIN passing ON passing.game_id = k.game_id AND passing.team = k.team AND passing.gsis_id = k.gsis_id
     LEFT JOIN snaps sn ON sn.game_id = k.game_id AND sn.team = k.team AND sn.gsis_id = k.gsis_id
     LEFT JOIN part_cov pc ON pc.game_id = k.game_id AND pc.team = k.team
     LEFT JOIN routes r ON r.game_id = k.game_id AND r.team = k.team AND r.gsis_id = k.gsis_id
@@ -249,7 +273,8 @@ def player_game_stats_sql(has_participation: bool) -> str:
 
 
 def compute_player_game_stats(con: duckdb.DuckDBPyConnection) -> pd.DataFrame:
-    df = con.execute(player_game_stats_sql(_table_exists(con, "participation"))).df()
+    pbp_cols = {r[0] for r in con.execute("DESCRIBE pbp").fetchall()}
+    df = con.execute(player_game_stats_sql(_table_exists(con, "participation"), "passer_player_id" in pbp_cols)).df()
     df = df[df["position"].isin(SKILL_POSITIONS)].copy()
     df["game_date"] = pd.to_datetime(df["game_date"])
     df["position_group"] = df["position"].map(POSITION_GROUP)
@@ -288,7 +313,7 @@ def ewma_state(stats: pd.DataFrame, spans: Sequence[int] = SPANS) -> pd.DataFram
     out["qual_games"] = qual.groupby(stats["gsis_id"], sort=False).cumsum().to_numpy()
     out["last_snap_share"] = stats["snap_share"].astype(float).to_numpy()
     ratio_cols = sorted({c for pair in RATIO_METRICS.values() for c in pair})
-    cols = list(SHARE_METRICS) + ratio_cols
+    cols = list(SHARE_METRICS) + list(VOLUME_METRICS) + ratio_cols
     values = stats[cols].astype(float)
     values["gsis_id"] = stats["gsis_id"]
     for span in spans:
@@ -296,6 +321,8 @@ def ewma_state(stats: pd.DataFrame, spans: Sequence[int] = SPANS) -> pd.DataFram
               .reset_index(level=0, drop=True).sort_index())
         for m in SHARE_METRICS:
             out[f"{m}_ewm{span}"] = ew[m].to_numpy()
+        for m, name in VOLUME_METRICS.items():
+            out[f"{name}_ewm{span}"] = ew[m].to_numpy()
         for name, (num, den) in RATIO_METRICS.items():
             d = ew[den].to_numpy()
             out[f"{name}_ewm{span}"] = np.where(d > 0, ew[num].to_numpy() / np.where(d > 0, d, 1), np.nan)
@@ -557,14 +584,41 @@ def build_panel(stats: pd.DataFrame, sched: pd.DataFrame, lookback: int = ELIGIB
     ahead = pd.concat([pg.assign(target_idx=pg["team_game_idx"] + k) for k in range(1, lookback + 1)],
                       ignore_index=True).merge(targets, on=["team", "target_idx"], how="inner")
     ahead = ahead[ahead["next_game_date"].isna() | (ahead["target_date"] <= ahead["next_game_date"])]
-    eligible = ahead[["gsis_id", "team", "target_game_id"]].rename(columns={"target_game_id": "game_id"})
-    eligible = eligible.drop_duplicates(["gsis_id", "game_id"]).assign(eligible=True)
+    # Team games played (with stats) strictly between the appearance and the target: counting only
+    # ingested games keeps this robust to a week of data lag before an upcoming game.
+    played = {t: np.sort(g.unique()) for t, g in pg.groupby("team")["team_game_idx"]}
+    ahead["missed_team_games"] = 0
+    for t, g in ahead.groupby("team"):
+        arr = played.get(t, np.array([], dtype=int))
+        ahead.loc[g.index, "missed_team_games"] = (np.searchsorted(arr, g["target_idx"].to_numpy(), side="left")
+                                                   - np.searchsorted(arr, g["team_game_idx"].to_numpy(), side="right"))
+    eligible = ahead[["gsis_id", "team", "target_game_id", "missed_team_games"]].rename(
+        columns={"target_game_id": "game_id"})
+    eligible = (eligible.sort_values("missed_team_games").drop_duplicates(["gsis_id", "game_id"])
+                .assign(eligible=True))
 
     appeared = stats[["gsis_id", "team", "game_id"]].assign(eligible=False)
     panel = pd.concat([eligible, appeared], ignore_index=True)
     panel = panel.sort_values("eligible", ascending=False).drop_duplicates(["gsis_id", "game_id"], keep="first")
     return panel.merge(sched[["game_id", "team", "season", "week", "game_date", "opponent"]],
                        on=["game_id", "team"], how="inner")
+
+
+def apply_absence_rule(panel: pd.DataFrame, min_missed: int = MISSED_GAMES_OUT) -> pd.DataFrame:
+    """Eligible players without an injury designation who missed >= ``min_missed`` of the team's
+    played games since their last appearance, and were not on the report for the team's previous
+    game (``on_report_prev_game``, an injury they are returning from), are out (``injury_status`` = :data:`ABSENCE_LABEL`).
+    Point-in-time: only games before the row's game count. The dashboard can re-activate them."""
+    p = panel.copy()
+    if "missed_team_games" not in p:
+        return p
+    missed = pd.to_numeric(p["missed_team_games"], errors="coerce")
+    reported = p["on_report_prev_game"].fillna(False).astype(bool) if "on_report_prev_game" in p else False
+    hit = (p["eligible"].fillna(False).astype(bool) & p["injury_status"].isna() & (missed >= min_missed)
+           & ~reported)
+    p.loc[hit, "injury_status"] = [ABSENCE_LABEL.format(n=int(n)) for n in missed[hit]]
+    p["is_out"] = p["is_out"].fillna(False).astype(bool) | hit
+    return p
 
 
 def attach_injuries(con: duckdb.DuckDBPyConnection, panel: pd.DataFrame) -> pd.DataFrame:
@@ -576,7 +630,19 @@ def attach_injuries(con: duckdb.DuckDBPyConnection, panel: pd.DataFrame) -> pd.D
         FROM injuries WHERE gsis_id IS NOT NULL GROUP BY ALL""").df()
     panel = panel.merge(inj, on=["season", "week", "team", "gsis_id"], how="left")
     panel["is_out"] = panel["injury_status"].isin(OUT_STATUSES)
-    return panel
+    # Was he on the report (any status) for his team's previous scheduled game? Point-in-time:
+    # that report precedes this game.
+    sched = team_schedule(con)
+    prev = sched[["game_id", "team", "team_game_idx"]].merge(
+        sched[["team", "team_game_idx", "season", "week"]].rename(
+            columns={"season": "prev_season", "week": "prev_week"}).assign(team_game_idx=lambda d: d["team_game_idx"] + 1),
+        on=["team", "team_game_idx"], how="left")[["game_id", "team", "prev_season", "prev_week"]]
+    on_rep = inj[["season", "week", "team", "gsis_id"]].rename(columns={"season": "prev_season", "week": "prev_week"})
+    on_rep = on_rep.assign(on_report_prev_game=True).drop_duplicates(["prev_season", "prev_week", "team", "gsis_id"])
+    panel = panel.merge(prev, on=["game_id", "team"], how="left").merge(
+        on_rep, on=["prev_season", "prev_week", "team", "gsis_id"], how="left")
+    panel["on_report_prev_game"] = panel["on_report_prev_game"].fillna(False).astype(bool)
+    return panel.drop(columns=["prev_season", "prev_week"])
 
 
 def player_meta(stats: pd.DataFrame, con: duckdb.DuckDBPyConnection,
@@ -677,12 +743,13 @@ def compute_player_features(con: duckdb.DuckDBPyConnection, spans: Sequence[int]
     panel = attach_usage_prior(panel, stats)
     panel = attach_injuries(con, panel)
     panel = apply_roster_status(panel)
+    panel = apply_absence_rule(panel)
     panel = apply_injury_spillover(panel, spans)
     panel = panel[~panel["roster_status"].isin(ROSTER_GONE_STATUSES)]   # cut / traded: no longer on the team
     panel = validate_game_rosters(panel, sched)
     lead = ["season", "week", "game_id", "game_date", "team", "opponent", "gsis_id", "player_name", "position",
             "position_group", "eligible", "roster_only", "roster_status", "depth_rank", "prior_games", "qual_games",
-            "cold_start", "days_since_last_game", "last_game_team",
+            "cold_start", "days_since_last_game", "missed_team_games", "last_game_team",
             "injury_status", "is_out", "roster_valid", "is_top2", "team_top2_out"]
     rest = sorted(c for c in panel.columns if c not in lead)
     return panel[lead + rest].sort_values(["game_date", "game_id", "team", "gsis_id"]).reset_index(drop=True)

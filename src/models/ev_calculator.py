@@ -196,6 +196,65 @@ def circa_alignment(model_prob: float, line: float | None, circa_line: float | N
 
 
 # ======================================================================================
+# Bayesian market shrinkage (liquid markets)
+# ======================================================================================
+SHRINK_MIN_BOOKS = 7              # "liquid" market
+SHRINK_TRIGGER_EDGE_PCT = 10.0    # |model - no-vig market| above this triggers the shrink
+SHRINK_MARKET_WEIGHT = 0.55       # p_cal = w * p_market + (1 - w) * p_model
+DEVIATION_FLAG_EDGE_PCT = 12.0    # still this far from the market after shrinking -> warning
+DEVIATION_LABEL = "⚠️ Posible Desviación Contextual"
+
+
+def _same_line(a, b) -> np.ndarray:
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    return (np.isnan(a) & np.isnan(b)) | (np.abs(a - b) < 1e-9)
+
+
+def market_shrinkage(priced: pd.DataFrame, min_books: int = SHRINK_MIN_BOOKS,
+                     trigger_edge_pct: float = SHRINK_TRIGGER_EDGE_PCT, market_weight: float = SHRINK_MARKET_WEIGHT,
+                     flag_edge_pct: float = DEVIATION_FLAG_EDGE_PCT) -> pd.DataFrame:
+    """Shrink extreme model probabilities toward the no-vig market in liquid markets.
+
+    The anchor ``p_market`` is Circa's no-vig probability when Circa hangs the same line
+    (``circa_fair_prob``), else the devigged ``fair_prob``. When ``n_books >= min_books`` and
+    ``|model_prob - p_market| > trigger_edge_pct`` (both sides of a market are treated alike, so
+    Over and Under stay complementary): ``p_cal = market_weight * p_market + (1 - market_weight)
+    * model_prob``. ``model_p_win`` and ``model_american`` follow; ``edge_pct`` is recomputed
+    downstream from the new ``model_prob``. Adds ``raw_model_prob``, ``market_shrunk``,
+    ``shrink_anchor_prob`` and ``calibration_flag`` (:data:`DEVIATION_LABEL` when a shrunk row is
+    still more than ``flag_edge_pct`` from the anchor)."""
+    o = priced.copy()
+    o["raw_model_prob"] = o["model_prob"] if "model_prob" in o else np.nan
+    o["market_shrunk"] = False
+    o["shrink_anchor_prob"] = np.nan
+    o["calibration_flag"] = None
+    if o.empty or "model_prob" not in o:
+        return o
+    fair = pd.to_numeric(o["fair_prob"], errors="coerce") if "fair_prob" in o else pd.Series(np.nan, index=o.index)
+    if "circa_fair_prob" in o:
+        circa = pd.to_numeric(o["circa_fair_prob"], errors="coerce")
+        same = _same_line(o["line"], o["circa_line"]) if "circa_line" in o else np.ones(len(o), bool)
+        anchor = circa.where(circa.notna() & same, fair)
+    else:
+        anchor = fair
+    p = o["model_prob"].astype(float)
+    books = pd.to_numeric(o.get("n_books"), errors="coerce").fillna(0)
+    hit = anchor.notna() & (books >= min_books) & (100 * (p - anchor).abs() > trigger_edge_pct)
+    p_cal = (market_weight * anchor + (1 - market_weight) * p).clip(1e-6, 1 - 1e-6)
+    o["shrink_anchor_prob"] = anchor
+    o.loc[hit, "model_prob"] = p_cal[hit]
+    o["market_shrunk"] = hit
+    if "model_p_win" in o:
+        push = o["model_p_push"].clip(0, 0.999) if "model_p_push" in o else 0.0
+        o.loc[hit, "model_p_win"] = (o["model_prob"] * (1 - push))[hit]
+    if "model_american" in o:
+        o.loc[hit, "model_american"] = dv.decimal_to_american(1 / o.loc[hit, "model_prob"].to_numpy(float))
+    flag = hit & (100 * (o["model_prob"] - anchor) > flag_edge_pct)
+    o["calibration_flag"] = np.where(flag, DEVIATION_LABEL, None)
+    return o
+
+
+# ======================================================================================
 # Auto-Screener
 # ======================================================================================
 @dataclass(frozen=True)
@@ -212,7 +271,7 @@ class ScreenerRules:
 
 
 SCREENER_COLUMNS = ["Partido & Hora", "Jugada", "Línea", "Prob. Modelo (Fair)", "Línea & Momio Circa",
-                    "Edge %", "Momio Mínimo Aceptable en Draftea", "Señal Circa", "Libros"]
+                    "Edge %", "Momio Mínimo Aceptable en Draftea", "Señal Circa", "Alerta", "Libros"]
 MARKET_LABELS = {
     "player_pass_yds": "Yardas por pase", "player_pass_tds": "TD de pase", "player_pass_attempts": "Intentos de pase",
     "player_pass_completions": "Pases completos", "player_pass_interceptions": "Intercepciones",
@@ -286,5 +345,7 @@ def format_screener(d: pd.DataFrame, rules: ScreenerRules = ScreenerRules()) -> 
         "Edge %": d["edge_pct"].to_numpy(float),
         "Momio Mínimo Aceptable en Draftea": [fmt_am(v) for v in min_am],
         "Señal Circa": signal,
+        "Alerta": (d["calibration_flag"].where(d["calibration_flag"].notna(), "") if "calibration_flag" in d
+                   else pd.Series("", index=d.index)).to_numpy(object),
         "Libros": d["n_books"].astype(int).to_numpy(),
     })[SCREENER_COLUMNS].reset_index(drop=True)

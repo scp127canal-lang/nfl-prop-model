@@ -673,6 +673,7 @@ def price_markets(con: duckdb.DuckDBPyConnection, sharp_priority: Sequence[str] 
     out["model_prob"] = (out["model_p_win"] / (1 - out["model_p_push"].clip(0, 0.999))).clip(bt.EPS, 1 - bt.EPS)
     out = blend_thin_history(out)
     out = evc.attach_circa(out, evc.circa_quotes(odds, devig_method))
+    out = evc.market_shrinkage(out)     # liquid markets: pull > 10 pp edges toward the no-vig line
     out["fair_american"] = dv.decimal_to_american(1 / out["fair_prob"].clip(bt.EPS, 1 - bt.EPS))
     out["model_american"] = dv.decimal_to_american(1 / out["model_prob"])
     return out, diag

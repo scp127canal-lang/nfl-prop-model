@@ -193,3 +193,56 @@ def test_app_renders_auto_screener_without_live_calls(env, no_network):  # noqa:
     assert any("Auto-Screener" in m.value for m in at.markdown)
     assert any("Ninguna jugada" in i.value for i in at.info)          # fixture odds have no Circa quote
     assert at.session_state["live_injuries_checked"] and no_network == []
+
+
+# ---------------------------------------------------------------------------- market shrinkage
+def _shrink_rows() -> pd.DataFrame:
+    base = {"market_key": "player_receptions", "line": 5.5, "circa_line": 5.5, "model_p_push": 0.0,
+            "model_american": -150.0}
+    rows = [
+        dict(selection="liquid extreme", model_prob=0.70, fair_prob=0.52, circa_fair_prob=0.50, n_books=8),
+        dict(selection="thin market", model_prob=0.70, fair_prob=0.52, circa_fair_prob=0.50, n_books=5),
+        dict(selection="small edge", model_prob=0.58, fair_prob=0.52, circa_fair_prob=0.50, n_books=9),
+        dict(selection="huge edge", model_prob=0.85, fair_prob=0.52, circa_fair_prob=0.50, n_books=9),
+        dict(selection="circa other line", model_prob=0.70, fair_prob=0.52, circa_fair_prob=0.40, n_books=9,
+             circa_line=6.5),
+    ]
+    df = pd.DataFrame([{**base, **r} for r in rows])
+    df["model_p_win"] = df["model_prob"]
+    return df
+
+
+def test_market_shrinkage_pulls_liquid_extreme_edges_toward_circa():
+    out = evc.market_shrinkage(_shrink_rows()).set_index("selection")
+    r = out.loc["liquid extreme"]
+    assert r["market_shrunk"] and r["raw_model_prob"] == pytest.approx(0.70)
+    assert r["model_prob"] == pytest.approx(0.55 * 0.50 + 0.45 * 0.70)        # anchored on Circa no-vig
+    assert r["model_p_win"] == pytest.approx(r["model_prob"])
+    assert r["model_american"] == pytest.approx(dv.decimal_to_american(1 / r["model_prob"]))
+    raw_edge = dv.edge_pct(0.70, 0.52)
+    assert dv.edge_pct(r["model_prob"], 0.52) < raw_edge                       # edge recomputed smaller
+    assert pd.isna(r["calibration_flag"])                                         # 9 pp after shrink
+    assert not out.loc["thin market", "market_shrunk"]                           # < 7 books
+    assert out.loc["thin market", "model_prob"] == pytest.approx(0.70)
+    assert not out.loc["small edge", "market_shrunk"]                            # 8 pp < 10 pp trigger
+    h = out.loc["huge edge"]
+    assert h["market_shrunk"] and h["model_prob"] == pytest.approx(0.55 * 0.50 + 0.45 * 0.85)
+    assert h["calibration_flag"] == evc.DEVIATION_LABEL                          # still 15.75 pp > 12
+    c = out.loc["circa other line"]                                              # Circa at 6.5: use fair_prob
+    assert c["model_prob"] == pytest.approx(0.55 * 0.52 + 0.45 * 0.70)
+
+
+def test_market_shrinkage_treats_both_sides_alike():
+    df = _shrink_rows().iloc[[0]].copy()
+    under = df.assign(selection="under", model_prob=0.30, model_p_win=0.30, fair_prob=0.48, circa_fair_prob=0.50)
+    out = evc.market_shrinkage(pd.concat([df, under], ignore_index=True))
+    assert out["market_shrunk"].all()
+    assert out["model_prob"].sum() == pytest.approx(1.0)
+
+
+def test_screener_shows_deviation_flag():
+    ev = _ev().iloc[[0]].copy()
+    ev["calibration_flag"] = evc.DEVIATION_LABEL
+    t = evc.format_screener(evc.screen(ev))
+    assert t.loc[0, "Alerta"] == evc.DEVIATION_LABEL
+    assert evc.format_screener(evc.screen(_ev())).loc[0, "Alerta"] == ""

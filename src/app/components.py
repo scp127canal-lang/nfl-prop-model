@@ -136,6 +136,9 @@ SCREENER_COLUMN_CONFIG = {
                                               help="Probabilidad del modelo menos probabilidad justa sin vig (pp)"),
     "Momio Mínimo Aceptable en Draftea": st.column_config.TextColumn(
         help="Peor momio americano que aún deja ≥ 3% de edge frente a la probabilidad del modelo"),
+    "Alerta": st.column_config.TextColumn(
+        help="Mercado líquido (≥ 7 libros) donde el modelo sigue > 12 pp sobre el mercado aun tras el "
+             "encogimiento bayesiano: revisa contexto (lesiones, clima, rol) antes de apostar"),
     "Libros": st.column_config.NumberColumn(format="%d"),
 }
 
@@ -153,6 +156,8 @@ def screener_cards(top: pd.DataFrame, raw: pd.DataFrame | None = None, on_log=No
             st.markdown(f"Momio mínimo en Draftea: **{r['Momio Mínimo Aceptable en Draftea']}**  \n"
                         f"Modelo: {r['Prob. Modelo (Fair)']}  \nCirca: {r['Línea & Momio Circa']}")
             st.caption(r["Señal Circa"] or "")
+            if r.get("Alerta"):
+                st.warning(r["Alerta"])
             if raw is None or on_log is None or i >= len(raw):
                 continue
             row = raw.iloc[i]

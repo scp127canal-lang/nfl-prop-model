@@ -328,6 +328,29 @@ def test_ewma_equals_pandas_on_prior_games_only(full_player, player, week_n):
     assert row["prior_games"] == len(hist)
 
 
+@pytest.mark.parametrize("player,week_n", [("DET_WR1", 7), ("CHI_RB1", UPCOMING_WEEK)])
+def test_targets_per_game_ewma5_weights_recent_games(full_player, player, week_n):
+    """Raw target volume uses EWMA(span=5) over prior games only, not a season mean."""
+    raw = _raw_target_share()
+    hist = raw[(raw.receiver_player_id == player) & (raw.week < week_n)]["targets"].astype(float)
+    row = full_player[(full_player.gsis_id == player) & (full_player.week == week_n)].iloc[0]
+    assert row["targets_per_game_ewm5"] == pytest.approx(hist.ewm(span=5, min_periods=1).mean().iloc[-1])
+    assert "pass_attempts_ewm5" in full_player.columns
+
+
+def test_volume_ewma_tracks_a_late_role_increase():
+    """A receiver going from 3 to 9 targets: EWMA5 sits well above the plain season mean."""
+    targets = [3, 3, 3, 3, 3, 9, 9, 9]
+    stats = pd.DataFrame({"gsis_id": "X", "team": "AAA", "game_id": [f"g{i}" for i in range(8)],
+                          "game_date": pd.date_range("2026-09-10", periods=8, freq="7D"),
+                          "targets": targets, "pass_attempts": 0, "snap_share": 0.8})
+    for c in pu.SHARE_METRICS + ("rec_yards", "routes", "ryoe", "designed_carries"):
+        if c not in stats:
+            stats[c] = 0.1
+    st = pu.ewma_state(stats, spans=(5,))
+    assert st["targets_per_game_ewm5"].iloc[-1] > np.mean(targets) + 1.0
+
+
 def test_route_participation_and_snap_share(full_player):
     wk = full_player[(full_player.week == 6) & full_player.eligible].set_index("gsis_id")
     assert wk.loc["DET_WR1", "route_participation_ewm5"] == pytest.approx(1.0)
@@ -562,3 +585,52 @@ def test_depth_snap_prior_tiers():
     pos = pd.Series(["QB", "QB", "RB", "WR", "WR", "TE"])
     got = pu.depth_snap_prior(pos, pd.Series([1, 2, 9, 3, None, 2])).tolist()
     assert got == [0.97, 0.0, 0.12, 0.55, pu.NO_DEPTH_SNAP_PRIOR["WR"], 0.30]
+
+
+# ---------------------------------------------------------------------------- absence rule
+def _mini_sched(n=6):
+    rows = [{"game_id": f"g{i}", "season": 2026, "week": i + 1, "game_date": pd.Timestamp("2026-09-10") + pd.Timedelta(days=7 * i),
+             "team": "AAA", "opponent": "BBB", "team_game_idx": i} for i in range(n)]
+    return pd.DataFrame(rows)
+
+
+def test_missed_team_games_counts_only_played_games():
+    """P plays g0, g1, sits g2, g3: eligible for g2 (0 missed), g3 (1), g4 (2). Q plays every
+    game up to g3, so g4/g5 count as played only through g3 (g4 has no stats yet: data lag)."""
+    sched = _mini_sched()
+    st = pd.DataFrame([{"gsis_id": pid, "team": "AAA", "game_id": f"g{i}",
+                        "game_date": sched.at[i, "game_date"]} for pid, games in (("P", (0, 1)), ("Q", (0, 1, 2, 3)))
+                       for i in games])
+    panel = pu.build_panel(st, sched).set_index(["gsis_id", "game_id"])
+    assert panel.loc[("P", "g2"), "missed_team_games"] == 0
+    assert panel.loc[("P", "g3"), "missed_team_games"] == 1
+    assert panel.loc[("P", "g4"), "missed_team_games"] == 2
+    assert panel.loc[("P", "g5"), "missed_team_games"] == 2        # g4 not ingested: not counted as missed
+    assert panel.loc[("Q", "g4"), "missed_team_games"] == 0
+
+
+def test_absence_rule_marks_unreported_absences_out():
+    p = pd.DataFrame({
+        "gsis_id": ["A", "B", "C", "D", "E", "F"],
+        "eligible": [True, True, True, True, True, False],
+        "injury_status": [None, None, "Questionable", None, None, None],
+        "is_out": False,
+        "missed_team_games": [0, 1, 2, 3, 2, 4],
+        "on_report_prev_game": [False, False, False, True, False, False],
+    })
+    out = pu.apply_absence_rule(p).set_index("gsis_id")
+    assert not out.at["A", "is_out"]                                   # played last game
+    assert out.at["B", "is_out"] and out.at["B", "injury_status"] == pu.ABSENCE_LABEL.format(n=1)
+    assert not out.at["C", "is_out"]                                   # Questionable: kept
+    assert not out.at["D", "is_out"]                                   # returning from a reported injury
+    assert out.at["E", "is_out"]
+    assert not out.at["F", "is_out"]                                   # not in the eligible pool
+    assert "Doubtful" in pu.OUT_STATUSES
+
+
+def test_absence_rule_is_point_in_time(full_player):
+    """The rule only uses games before the row: a player's rows before his absence are untouched."""
+    fp = full_player[full_player["eligible"]]
+    marked = fp[fp["injury_status"].astype(str).str.startswith("Sin jugar")]
+    assert (marked["missed_team_games"] >= pu.MISSED_GAMES_OUT).all()
+    assert (~marked["on_report_prev_game"]).all()

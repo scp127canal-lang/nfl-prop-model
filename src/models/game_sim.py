@@ -46,6 +46,14 @@ Weather (``simulate_game(..., weather={...})``, from ``src.ingestion.weather_cli
   (-5% when both), weighted toward yards per reception (deep balls) rather than catch rate.
 Domes / unavailable forecasts change nothing.
 
+Game environment: ``pace_multiplier = 1 + (market_total - 44.5) x 0.012`` (clipped to [0.88,
+1.15]) scales the pass share of TDs and, at half strength, the pass rate. The market total already
+sets team points (and so total TDs) through ``pred_points``; the multiplier only tilts the mix
+toward passing in projected shootouts (total >= 48.5) and toward the run in low-total games.
+
+TD dispersion: ``td_alpha`` (default 0 = off) switches team TD counts to Gamma-Poisson. Real team
+and QB pass TDs are slightly *under*-dispersed (Var/mean ~ 0.88, 2021-25), so it stays off.
+
 Defense vs. position (``defense_vs_position`` table, ``team_ratings``): what the opposing defense
 allowed per opportunity to each position over its last 5 games, as a factor in [0.90, 1.10].
 WR / TE / RB receiving efficiency uses ``sqrt(position factor x QB passing factor)`` (split like
@@ -123,6 +131,32 @@ COLD_TEMP_F = 25.0
 WET_OR_COLD_PENALTY = 0.03            # one condition
 WET_AND_COLD_PENALTY = 0.05           # both
 WEATHER_CATCH_EXPONENT = 0.25         # precip/cold hit yards per catch (deep passing) harder
+# Game environment (market total) -> pass / rush mix. Points and TDs already follow the market total
+# through ``pred_points``, so the multiplier only moves the *mix*: pass TD share x m, pass rate
+# x (1 + 0.5 (m - 1)). Team points stay anchored to the market.
+PACE_NEUTRAL_TOTAL = 44.5
+PACE_SLOPE = 0.012
+PACE_BOUNDS = (0.88, 1.15)
+PACE_VOLUME_FRACTION = 0.5
+# Gamma-Poisson (NB) dispersion of team TD counts: Var = lam + alpha lam^2. 0 = off (default):
+# 2021-25 team pass TDs have Var/mean ~ 0.89 and QB pass TDs ~ 0.87, i.e. *under*-dispersed, which
+# the binomial scoring matched to ``sd_points`` already reproduces. Kept as an opt-in.
+TD_DISPERSION_ALPHA = 0.0
+# Volume / efficiency calibration: multipliers on the sim's *inputs* (never on its outputs), so team
+# plays, carries, targets and points are unchanged, the QB's lines stay the sums over his receivers
+# and TDs stay tied to points. Fitted by ``scripts/diagnose_prop_bias.py fit --train 2024 2025
+# --test 2026 --sample 150`` (coordinate grid search on PIT bias vs realized stats, depth mode), after
+# the real fix of the Under bias (``player_usage.apply_absence_rule``: ~20% of team volume had been
+# going to players who did not play). Out of sample (2026 weeks 1-13, 193 games) every prop stat's
+# PIT bias is within +-3.5 pp (raw sim before both fixes: -7..+13 pp).
+CALIBRATION_KEYS = ("plays", "pass_rate", "catch_rate", "ypr", "ypc", "target_concentration", "carry_concentration",
+                    "qb_carry_share", "qb_attempt_share")
+STAT_CALIBRATION_FACTORS: dict[str, float] = {
+    "qb_carry_share": 1.4,      # QB rush attempts were 1.38x the sim (scrambles; QB share is diluted by the cap)
+    "qb_attempt_share": 0.94,   # starting QB threw 0.94x the team's attempts (relief QBs, blowouts, injuries)
+    "ypc": 1.03,
+    "ypr": 1.03,
+}
 
 # Odds API market key -> SimResult stat name
 MARKET_STATS = {
@@ -466,10 +500,27 @@ class TeamParams:
     pass_td_share: float
     sd_points: float | None = None   # target outcome SD of team points; None -> Poisson scoring
     qb_attempt_share: float = 1.0    # share of the team's passing credited to the starting QB
+    market_total: float | None = None  # game's market total; drives ``pace_multiplier``
 
 
-def load_players(con: duckdb.DuckDBPyConnection, game_id: str) -> pd.DataFrame:
-    """Active skill players for a game with shares and shrunk efficiency (all as-of game date)."""
+def concentrate_shares(shares: np.ndarray, gamma: float, total: float) -> np.ndarray:
+    """``total x s^gamma / sum(s^gamma)``: gamma = 1 is a proportional rescale, gamma > 1 moves
+    share from small to large holders (team total unchanged)."""
+    s = np.maximum(np.asarray(shares, dtype=float), 0.0)
+    w = s ** gamma
+    tot_w = w.sum()
+    return total * w / tot_w if tot_w > 0 else s
+
+
+def load_players(con: duckdb.DuckDBPyConnection, game_id: str, calibration: Mapping[str, float] | None = None
+                 ) -> pd.DataFrame:
+    """Active skill players for a game with shares and shrunk efficiency (all as-of game date).
+
+    Each team's target / carry shares are capped at ``MAX_TEAM_*_SHARE`` and, for non-QBs, spread
+    with ``concentrate_shares`` using ``calibration['target_concentration' / 'carry_concentration']``
+    (default :data:`STAT_CALIBRATION_FACTORS`): the shares are EWMAs from different weeks, so a
+    backup's spot starts inflate them and a plain proportional rescale takes volume from starters."""
+    cal = STAT_CALIBRATION_FACTORS if calibration is None else calibration
     have = {r[0] for r in con.execute("DESCRIBE player_features").fetchall()}
     opt = {"qual_games": "NULL::INTEGER", "target_share_prior": "NULL::DOUBLE", "carry_share_prior": "NULL::DOUBLE",
            "snap_share_expected": "NULL::DOUBLE", "roster_only": "FALSE", "roster_status": "NULL::VARCHAR",
@@ -530,11 +581,24 @@ def load_players(con: duckdb.DuckDBPyConnection, game_id: str) -> pd.DataFrame:
     df.loc[~df["active"], ["target_share", "carry_share"]] = 0.0
     _cap_roster_only(df)
     for team in df["team"].unique():
-        for col, cap in (("target_share", MAX_TEAM_TARGET_SHARE), ("carry_share", MAX_TEAM_CARRY_SHARE)):
+        for col, cap, key in (("target_share", MAX_TEAM_TARGET_SHARE, "target_concentration"),
+                              ("carry_share", MAX_TEAM_CARRY_SHARE, "carry_concentration")):
             m = df["team"] == team
             tot = df.loc[m, col].sum()
             if tot > cap:
                 df.loc[m, col] *= cap / tot
+            nq = m & (df["position"] != "QB")
+            if col == "carry_share" and float(cal.get("qb_carry_share", 1.0)) != 1.0:
+                # QB rushing share x f; non-QBs give / take the difference (team total unchanged)
+                team_tot = df.loc[m, col].sum()
+                qb = m & (df["position"] == "QB")
+                df.loc[qb, col] = np.minimum(df.loc[qb, col] * float(cal["qb_carry_share"]), 0.5)
+                rest, room = df.loc[nq, col].sum(), max(team_tot - df.loc[qb, col].sum(), 0.0)
+                if rest > 0:
+                    df.loc[nq, col] *= room / rest
+            gamma = float(cal.get(key, 1.0))
+            if gamma != 1.0 and df.loc[nq, col].sum() > 0:
+                df.loc[nq, col] = concentrate_shares(df.loc[nq, col].to_numpy(float), gamma, df.loc[nq, col].sum())
     return df.drop(columns=["tgt", "rec", "rec_yds", "car", "rush_yds", "att", "ints"]).reset_index(drop=True)
 
 
@@ -932,6 +996,24 @@ def depth_overrides(players: pd.DataFrame, inactive: Sequence[str] = (), reactiv
 # ======================================================================================
 # Simulation
 # ======================================================================================
+def pace_multiplier(market_total: float | None) -> float:
+    """1 + (total - 44.5) x 0.012, clipped to [0.88, 1.15]; 1.0 without a total."""
+    if market_total is None or not np.isfinite(market_total):
+        return 1.0
+    return float(np.clip(1.0 + (float(market_total) - PACE_NEUTRAL_TOTAL) * PACE_SLOPE, *PACE_BOUNDS))
+
+
+def gamma_poisson(rng: np.random.Generator, lam: float | np.ndarray, alpha: float, size: int | None = None
+                  ) -> np.ndarray:
+    """Counts with mean ``lam`` and Var = lam + alpha lam^2 (Poisson whose rate is Gamma(1/alpha,
+    alpha)-mixed); ``alpha <= 0`` is plain Poisson."""
+    lam = np.maximum(np.asarray(lam, dtype=float), 0.0)
+    if alpha <= 0:
+        return rng.poisson(lam, size)
+    shape = 1.0 / alpha
+    return rng.poisson(lam * rng.gamma(shape, alpha, size if size is not None else lam.shape))
+
+
 def _nb(rng: np.random.Generator, mean: np.ndarray, k: float) -> np.ndarray:
     """Negative Binomial via Gamma-Poisson mixture: E = mean, Var = mean + mean^2 / k."""
     mean = np.maximum(mean, 0.0)
@@ -1041,18 +1123,24 @@ def scoring_opportunities(lam_td: float, lam_fg: float, sd_points: float | None)
     return int(ns[np.argmin([abs(_points_var(n, lam_td, lam_fg) - target) for n in ns])])
 
 
-def simulate_points(team_params: Mapping[str, TeamParams], n_trials: int, rng: np.random.Generator
+def simulate_points(team_params: Mapping[str, TeamParams], n_trials: int, rng: np.random.Generator,
+                    td_alpha: float = TD_DISPERSION_ALPHA
                     ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Team TDs, FGs and points per trial. Mean = predicted points. Dispersion is matched to
     ``sd_points`` (from the game model's residuals) with binomial scoring over an effective
-    number of chances, because plain Poisson scoring overstates NFL score variance."""
+    number of chances, because plain Poisson scoring overstates NFL score variance.
+    ``td_alpha > 0`` instead draws TDs Gamma-Poisson (NB, same mean, Var = lam + alpha lam^2) and
+    FGs Poisson; the pass / rush TD split (and so every player's TDs) inherits that dispersion."""
     tds, fgs, pts = {}, {}, {}
     for t, p in team_params.items():
         mean_pts = max(p.pred_points, 0.5)
         lam_td = TD_POINT_SHARE * mean_pts / POINTS_PER_TD
         lam_fg = (1 - TD_POINT_SHARE) * mean_pts / 3.0
         n = scoring_opportunities(lam_td, lam_fg, p.sd_points)
-        if n is None:
+        if td_alpha > 0:
+            tds[t] = gamma_poisson(rng, lam_td, td_alpha, n_trials)
+            fgs[t] = rng.poisson(lam_fg, n_trials)
+        elif n is None:
             tds[t] = rng.poisson(lam_td, n_trials)
             fgs[t] = rng.poisson(lam_fg, n_trials)
         else:
@@ -1063,8 +1151,9 @@ def simulate_points(team_params: Mapping[str, TeamParams], n_trials: int, rng: n
 
 
 def simulate(players: pd.DataFrame, team_params: Mapping[str, TeamParams], n_trials: int = N_TRIALS,
-             seed: int | None = None, game_id: str = "", allocation: str = "constrained") -> SimResult:
-    """Pure vectorized simulator (no DB access)."""
+             seed: int | None = None, game_id: str = "", allocation: str = "constrained",
+             td_alpha: float = TD_DISPERSION_ALPHA) -> SimResult:
+    """Pure vectorized simulator (no DB access). ``td_alpha``: see :func:`simulate_points`."""
     if allocation not in ("constrained", "independent_nb"):
         raise ValueError("allocation must be 'constrained' or 'independent_nb'")
     rng = np.random.default_rng(seed)
@@ -1072,7 +1161,7 @@ def simulate(players: pd.DataFrame, team_params: Mapping[str, TeamParams], n_tri
     if len(teams) != 2:
         raise ValueError("simulate needs exactly two teams")
     T = n_trials
-    tds, fgs, pts = simulate_points(team_params, T, rng)
+    tds, fgs, pts = simulate_points(team_params, T, rng, td_alpha)
 
     stats: dict[str, dict[str, np.ndarray]] = {}
     team_out: dict[str, dict[str, np.ndarray]] = {}
@@ -1081,8 +1170,11 @@ def simulate(players: pd.DataFrame, team_params: Mapping[str, TeamParams], n_tri
     for t, p in team_params.items():
         o = teams[1 - teams.index(t)]
         margin_resid = (pts[t] - pts[o]) - (p.pred_points - team_params[o].pred_points)
+        pace = pace_multiplier(p.market_total)
+        base_pass_rate = float(np.clip(p.pred_pass_rate * (1 + PACE_VOLUME_FRACTION * (pace - 1)), 0.05, 0.95))
+        pass_td_share = float(np.clip(p.pass_td_share * pace, 0.05, 0.95))
         plays = np.clip(np.rint(p.pred_plays + p.beta_plays * margin_resid + rng.normal(0, p.sd_plays, T)), 30, 100).astype(int)
-        pass_rate = expit(logit(p.pred_pass_rate) + p.beta_pass_rate * margin_resid + rng.normal(0, p.sd_logit_pass_rate, T))
+        pass_rate = expit(logit(base_pass_rate) + p.beta_pass_rate * margin_resid + rng.normal(0, p.sd_logit_pass_rate, T))
         dropbacks = rng.binomial(plays, pass_rate)
         sacks = rng.binomial(dropbacks, p.sack_rate)
         scrambles = rng.binomial(dropbacks - sacks, p.scramble_rate)
@@ -1132,7 +1224,7 @@ def simulate(players: pd.DataFrame, team_params: Mapping[str, TeamParams], n_tri
                 rng, carries[:, j], lambda s, a=shape, sc=scale: rng.gamma(a, sc, s) - RUSH_SHIFT)
 
         # Touchdowns: team TDs -> pass/rush -> players by this trial's opportunities x RZ factor.
-        pass_tds_team = rng.binomial(tds[t], p.pass_td_share)
+        pass_tds_team = rng.binomial(tds[t], pass_td_share)
         rush_tds_team = tds[t] - pass_tds_team
         rz_t = roster["rz_targets_ewm5"].fillna(0).to_numpy(float)
         rz_c = roster["rz_carries_ewm5"].fillna(0).to_numpy(float)
@@ -1175,7 +1267,8 @@ def simulate(players: pd.DataFrame, team_params: Mapping[str, TeamParams], n_tri
         td_owner.append(None)
         team_out[t] = {"points": pts[t], "tds": tds[t], "fgs": fgs[t], "plays": plays, "pass_rate": pass_rate,
                        "dropbacks": dropbacks, "sacks": sacks, "scrambles": scrambles, "pass_attempts": attempts,
-                       "carries": team_carries, "targets": targets.sum(axis=1)}
+                       "carries": team_carries, "targets": targets.sum(axis=1),
+                       "pace_multiplier": np.full(T, pace)}
 
     # First TD scorer: uniform over this trial's offensive TDs.
     counts = np.stack(td_counts, axis=1)
@@ -1244,7 +1337,8 @@ def game_inputs(con: duckdb.DuckDBPyConnection, game_id: str, model: GameModel |
         raise ValueError("Supplied GameModel was trained on games on/after this game's date (leakage)")
     pred = model.predict(rows)
     params = {}
-    for _, r in pred.iterrows():
+    for idx, r in pred.iterrows():
+        tot = rows.at[idx, "total_line"]
         params[r["team"]] = TeamParams(
             team=r["team"], pred_points=float(r["pred_points"]), pred_plays=float(r["pred_plays"]),
             pred_pass_rate=float(r["pred_pass_rate"]), sd_plays=model.resid["sd_plays"],
@@ -1252,8 +1346,34 @@ def game_inputs(con: duckdb.DuckDBPyConnection, game_id: str, model: GameModel |
             beta_pass_rate=model.resid["beta_pass_rate"], sack_rate=model.league["sack_rate"],
             scramble_rate=model.league["scramble_rate"], target_rate=model.league["target_rate"],
             int_rate=model.league["int_rate"], pass_td_share=model.league["pass_td_share"],
-            sd_points=model.resid.get("sd_points"))
+            sd_points=model.resid.get("sd_points"),
+            market_total=float(tot) if pd.notna(tot) else None)
     return params, model
+
+
+def apply_calibration(players: pd.DataFrame, params: Mapping[str, TeamParams],
+                      factors: Mapping[str, float] | None) -> pd.DataFrame:
+    """Scale the simulator's inputs by ``factors`` (keys in :data:`CALIBRATION_KEYS`; missing = 1).
+
+    ``*_concentration`` and ``qb_carry_share`` are used by :func:`load_players` and ignored here.
+    ``qb_attempt_share`` thins the starting QB's passing line (the rest of the team's passing goes
+    to relief QBs: blowouts, injuries), like the depth-chart split.
+    ``plays`` and ``pass_rate`` scale every team's predicted plays / pass rate (in place on
+    ``params``); ``catch_rate``, ``ypr`` and ``ypc`` scale each player's efficiency (returns a copy
+    of ``players``). Unknown keys raise."""
+    f = dict(factors or {})
+    bad = set(f) - set(CALIBRATION_KEYS)
+    if bad:
+        raise ValueError(f"unknown calibration keys {sorted(bad)}; allowed {CALIBRATION_KEYS}")
+    for p in params.values():
+        p.pred_plays *= f.get("plays", 1.0)
+        p.qb_attempt_share = float(np.clip(p.qb_attempt_share * f.get("qb_attempt_share", 1.0), 0.0, 1.0))
+        p.pred_pass_rate = float(np.clip(p.pred_pass_rate * f.get("pass_rate", 1.0), 0.05, 0.95))
+    out = players.copy()
+    out["catch_rate"] = np.clip(out["catch_rate"] * f.get("catch_rate", 1.0), 0.05, 0.97)
+    out["ypr"] = out["ypr"] * f.get("ypr", 1.0)
+    out["ypc"] = out["ypc"] * f.get("ypc", 1.0)
+    return out
 
 
 def simulate_game(game_id: str, usage_overrides: Mapping[str, Mapping[str, Any]] | None = None, *,
@@ -1261,7 +1381,9 @@ def simulate_game(game_id: str, usage_overrides: Mapping[str, Mapping[str, Any]]
                   db_path: Path = DEFAULT_DB_PATH, model: GameModel | None = None, kind: str = "ridge",
                   spread: float | None = None, total: float | None = None,
                   allocation: str = "constrained", depth: Mapping[str, Any] | None = None,
-                  weather: Mapping[str, Any] | None = None, defense_adjust: bool = True) -> SimResult:
+                  weather: Mapping[str, Any] | None = None, defense_adjust: bool = True,
+                  td_alpha: float = TD_DISPERSION_ALPHA,
+                  calibration: Mapping[str, float] | None = None) -> SimResult:
     """Simulate ``game_id`` ``n_trials`` times and return full per-player stat arrays.
 
     ``usage_overrides`` example::
@@ -1284,7 +1406,8 @@ def simulate_game(game_id: str, usage_overrides: Mapping[str, Mapping[str, Any]]
     con = con or duckdb.connect(str(db_path), read_only=True)
     try:
         params, _ = game_inputs(con, game_id, model=model, kind=kind, spread=spread, total=total)
-        players = load_players(con, game_id)
+        cal = STAT_CALIBRATION_FACTORS if calibration is None else calibration
+        players = load_players(con, game_id, cal)
         dvp = defense_factors(con, game_id) if defense_adjust else {}
     finally:
         if own:
@@ -1313,7 +1436,9 @@ def simulate_game(game_id: str, usage_overrides: Mapping[str, Mapping[str, Any]]
             adjustments.setdefault(team, {})["weather"] = {**wf, "summary": weather.get("summary")}
     for team, eff in dvp_applied.items():
         adjustments.setdefault(team, {})["dvp"] = eff
-    res = simulate(players, params, n_trials=n_trials, seed=seed, game_id=game_id, allocation=allocation)
+    players = apply_calibration(players, params, cal)
+    res = simulate(players, params, n_trials=n_trials, seed=seed, game_id=game_id, allocation=allocation,
+                   td_alpha=td_alpha)
     res.adjustments = adjustments
     return res
 
