@@ -381,66 +381,56 @@ def edge_table(df: pd.DataFrame, key: str) -> None:
 # ======================================================================================
 # Horizontal legend centred under the plot + roomy margins, so on a narrow (portrait phone)
 # screen the legend never overlaps the title or the "mean" annotation.
-PLAYER_SIM_LEGEND = dict(
-    legend=dict(orientation="h", yanchor="top", y=-0.22, xanchor="center", x=0.5, bgcolor="rgba(0,0,0,0)"),
-    margin=dict(l=56, r=24, t=60, b=90))
-
-
-BOOK_COLORS = ["#58A6FF", "#FFB020", "#D2A8FF", "#FF7B72", "#39C5CF", "#F778BA", "#E3B341"]  # never emerald
 BAND_FILL = "rgba(255,255,255,0.06)"
+MEDIAN_LINE = "rgba(255,255,255,0.75)"
 
 
-def sim_histogram(x: np.ndarray, lines: pd.DataFrame, stat_label: str, player: str,
-                  highlight_line: float | None = None) -> go.Figure:
-    """Monte Carlo distribution: emerald bars on a transparent background, a shaded 10th–90th pct band,
-    dotted Median / Mean markers with staggered labels (paper y = 1.08 / 1.02 / 0.95, never overlapping)
-    and one vertical line per (book, line)."""
+def sim_histogram(x: np.ndarray, lines: pd.DataFrame | None, stat_label: str, player: str,
+                  active_line: float | None = None) -> go.Figure:
+    """Monte Carlo distribution in % of simulations: emerald bars (``go.Bar`` for small integer stats
+    such as Pass TDs / Receptions / Anytime TD, ``go.Histogram`` otherwise), shaded 10th–90th pct band,
+    dotted Median, dashed Mean, solid amber active line; labels staggered on paper y so they never overlap.
+    No legend: book prices show on hover at each quoted line."""
     x = np.asarray(x, float)
     discrete = np.allclose(x, np.round(x)) and (x.max() - x.min()) <= 60
-    fig = go.Figure()
     p10, p90 = (float(v) for v in np.percentile(x, [10, 90]))
-    fig.add_vrect(x0=p10, x1=p90, fillcolor=BAND_FILL, line_width=0, layer="below")
+    mean, median = float(x.mean()), float(np.median(x))
+    bars = dict(color=EMERALD, line=dict(color=PAPER, width=1))
+    hover = f"{stat_label} %{{x}}<br>%{{y:.1f}}% de simulaciones<extra></extra>"
+    fig = go.Figure()
     if discrete:
         vals, counts = np.unique(x, return_counts=True)
-        fig.add_bar(x=vals, y=counts / len(x), marker=dict(color=EMERALD, line=dict(width=0)), opacity=0.9,
-                    name="Simulated", hovertemplate=f"{stat_label} = %{{x:.0f}}<br>P = %{{y:.1%}}<extra></extra>")
+        fig.add_trace(go.Bar(x=vals, y=100 * counts / len(x), marker=bars, opacity=0.92, name="Simulated",
+                             hovertemplate=hover))
     else:
         lo, hi = np.percentile(x, [0.2, 99.8])
-        fig.add_histogram(x=np.clip(x, lo, hi), histnorm="probability", nbinsx=60, name="Simulated",
-                          marker=dict(color=EMERALD, line=dict(width=0)), opacity=0.9,
-                          hovertemplate=f"{stat_label} %{{x}}<br>P = %{{y:.1%}}<extra></extra>")
-    mean, median = float(x.mean()), float(np.median(x))
-    for val, color in ((median, TEXT), (mean, TEXT_2)):
-        fig.add_vline(x=val, line=dict(color=color, width=1.5, dash="dot"))
+        fig.add_trace(go.Histogram(x=np.clip(x, lo, hi), histnorm="percent", nbinsx=60, marker=bars, opacity=0.92,
+                                   name="Simulated", hovertemplate=hover))
+    fig.add_vrect(x0=p10, x1=p90, fillcolor=BAND_FILL, line_width=0)
+    fig.add_vline(x=median, line=dict(color=MEDIAN_LINE, width=1.5, dash="dot"))
+    fig.add_vline(x=mean, line=dict(color=EMERALD, width=1.5, dash="dash"))
     note = dict(xref="x", yref="paper", showarrow=False, bgcolor="rgba(14,17,23,0.85)", borderpad=2)
-    fig.add_annotation(x=median, y=1.08, text=f"Median {median:.1f}", font=dict(size=12, color=TEXT), **note)
-    fig.add_annotation(x=mean, y=1.02, text=f"Mean {mean:.1f}", font=dict(size=12, color=TEXT_2), **note)
-    fig.add_annotation(x=p90, y=0.95, xanchor="right", text=f"10th–90th pct: {p10:.0f}–{p90:.0f}",
+    fig.add_annotation(x=median, y=1.08, text=f"Med: {median:.1f}", font=dict(size=12, color=MEDIAN_LINE), **note)
+    fig.add_annotation(x=mean, y=1.01, text=f"Mean: {mean:.1f}", font=dict(size=12, color=EMERALD), **note)
+    fig.add_annotation(x=p90, y=0.94, xanchor="right", text=f"10th–90th pct: {p10:.0f}–{p90:.0f}",
                        font=dict(size=11, color=TEXT_2), **note)
-    if lines is not None and not lines.empty:
-        books = list(dict.fromkeys(lines["bookmaker_key"]))
-        color = lambda b: BOOK_COLORS[books.index(b) % len(BOOK_COLORS)]  # noqa: E731
-        for _, r in lines.iterrows():
-            dash = "dash" if r["is_alternate"] else "solid"
-            width = 3 if highlight_line is not None and float(r["line"]) == float(highlight_line) else 2
-            fig.add_vline(x=float(r["line"]), line=dict(color=color(r["bookmaker_key"]), width=width, dash=dash),
-                          opacity=0.9)
-        # legend entries (one per book) via invisible traces so identity is never color alone
-        for b in books:
-            fig.add_scatter(x=[None], y=[None], mode="lines", name=b, line=dict(color=color(b), width=2))
-        fig.add_scatter(x=[None], y=[None], mode="lines", name="alternate line", line=dict(color=TEXT_2, dash="dash"))
-        # hover markers carrying the prices at each line
+    if active_line is not None and np.isfinite(active_line):
+        fig.add_vline(x=float(active_line), line=dict(color=AMBER, width=2))
+        fig.add_annotation(x=float(active_line), y=0.86, xanchor="left", text=f"Line: {active_line:g}",
+                           font=dict(size=12, color=AMBER), **note)
+    if lines is not None and not lines.empty:     # hover markers carrying every book's prices at each line
         agg = lines.groupby("line").apply(lambda g: "<br>".join(
             f"{b}: O {fmt_american(o)} / U {fmt_american(u)}" for b, o, u in zip(g["bookmaker_key"], g["Over"], g["Under"])),
             include_groups=False)
-        fig.add_scatter(x=agg.index, y=[0] * len(agg), mode="markers", marker=dict(size=12, color="rgba(0,0,0,0)"),
-                        hovertext=agg.values, hovertemplate="line %{x}<br>%{hovertext}<extra></extra>", showlegend=False)
-    base_layout(fig, None, height=440, bargap=0.08)
-    fig.update_layout(**PLAYER_SIM_LEGEND)
-    fig.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", margin=dict(l=48, r=16, t=56, b=90),
-                      meta=dict(player=player, stat=stat_label, trials=len(x)))
-    fig.update_xaxes(title=stat_label, showgrid=False, zeroline=False, showline=True, linecolor=GRID, ticks="outside")
-    fig.update_yaxes(title="Probability", tickformat=".0%", gridcolor="rgba(255,255,255,0.04)", zeroline=False)
+        fig.add_trace(go.Scatter(x=agg.index, y=[0] * len(agg), mode="markers", hovertext=agg.values,
+                                 marker=dict(size=12, color="rgba(0,0,0,0)"),
+                                 hovertemplate="line %{x}<br>%{hovertext}<extra></extra>"))
+    fig.update_layout(
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", height=420, bargap=0.06, showlegend=False,
+        margin=dict(t=55, b=45, l=40, r=20), font=dict(family=FONT, color=TEXT, size=13),
+        hoverlabel=dict(bgcolor="#21262D", font_color=TEXT), meta=dict(player=player, stat=stat_label, trials=len(x)),
+        yaxis=dict(ticksuffix="%", gridcolor="rgba(255,255,255,0.06)", zeroline=False),
+        xaxis=dict(gridcolor="rgba(255,255,255,0.04)", zeroline=False, title=stat_label))
     return fig
 
 

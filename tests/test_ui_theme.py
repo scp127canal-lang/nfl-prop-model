@@ -116,14 +116,39 @@ def test_sim_histogram_style():
     x = np.random.default_rng(0).normal(60, 20, 5000).clip(0)
     lines = _lines([("pinnacle", "player_reception_yds", 58.5, -110, -110, False)])
     fig = ui.sim_histogram(x, lines, "Receiving yards", "WR1", 58.5)
-    assert fig.data[0].marker.color == "#00D47E"
-    assert fig.layout.paper_bgcolor == fig.layout.plot_bgcolor == "rgba(0,0,0,0)"
-    band = [sh for sh in fig.layout.shapes if sh.type == "rect"]
-    assert len(band) == 1 and band[0].fillcolor == "rgba(255,255,255,0.06)"
-    assert band[0].x0 == pytest.approx(np.percentile(x, 10)) and band[0].x1 == pytest.approx(np.percentile(x, 90))
-    notes = {a.text.split(" ")[0]: a for a in fig.layout.annotations}
-    assert (notes["Median"].y, notes["Mean"].y, notes["10th–90th"].y) == (1.08, 1.02, 0.95)
-    assert all(notes[k].yref == "paper" for k in ("Median", "Mean", "10th–90th"))
-    assert notes["10th–90th"].x == pytest.approx(np.percentile(x, 90)) and notes["10th–90th"].xanchor == "right"
-    dotted = [sh for sh in fig.layout.shapes if sh.type == "line" and sh.line.dash == "dot"]
-    assert len(dotted) == 2
+    h = fig.data[0]
+    assert h.type == "histogram" and h.histnorm == "percent" and h.opacity == 0.92
+    assert h.marker.color == "#00D47E" and h.marker.line.color == "#0E1117" and h.marker.line.width == 1
+    lay = fig.layout
+    assert lay.paper_bgcolor == lay.plot_bgcolor == "rgba(0,0,0,0)" and lay.showlegend is False
+    assert (lay.margin.t, lay.margin.b, lay.margin.l, lay.margin.r) == (55, 45, 40, 20)
+    assert lay.yaxis.ticksuffix == "%" and lay.yaxis.gridcolor == "rgba(255,255,255,0.06)" and not lay.yaxis.zeroline
+    assert lay.xaxis.gridcolor == "rgba(255,255,255,0.04)" and not lay.xaxis.zeroline
+    assert lay.xaxis.title.text == "Receiving yards"
+    p10, p90 = np.percentile(x, [10, 90])
+    band = [sh for sh in lay.shapes if sh.type == "rect"]
+    assert len(band) == 1 and band[0].fillcolor == "rgba(255,255,255,0.06)" and band[0].line.width == 0
+    assert band[0].x0 == pytest.approx(p10) and band[0].x1 == pytest.approx(p90)
+    vlines = {(sh.line.color, sh.line.dash): sh for sh in lay.shapes if sh.type == "line"}
+    assert vlines[("rgba(255,255,255,0.75)", "dot")].x0 == pytest.approx(np.median(x))
+    assert vlines[("#00D47E", "dash")].x0 == pytest.approx(x.mean())
+    active = vlines[("#FFB020", None)]
+    assert active.x0 == 58.5 and active.line.width == 2
+    notes = {a.text.split(":")[0]: a for a in lay.annotations}
+    assert notes["Med"].text == f"Med: {np.median(x):.1f}" and notes["Med"].y == 1.08
+    assert notes["Mean"].text == f"Mean: {x.mean():.1f}" and notes["Mean"].y == 1.01
+    band_note = notes["10th–90th pct"]
+    assert (band_note.x, band_note.xanchor, band_note.y) == (pytest.approx(p90), "right", 0.94)
+    assert notes["Line"].text == "Line: 58.5"
+    assert all(a.yref == "paper" for a in lay.annotations)
+    assert len({a.y for a in lay.annotations}) == len(lay.annotations)        # staggered: no shared height
+
+
+def test_sim_histogram_discrete_bars_and_no_line():
+    x = np.random.default_rng(1).poisson(4, 5000).astype(float)          # receptions-like integer stat
+    fig = ui.sim_histogram(x, None, "Receptions", "WR1")
+    bar = fig.data[0]
+    assert bar.type == "bar" and bar.opacity == 0.92 and bar.marker.color == "#00D47E"
+    assert sum(bar.y) == pytest.approx(100.0)                             # percent of simulations
+    assert not any(a.text.startswith("Line") for a in fig.layout.annotations)
+    assert len(fig.data) == 1

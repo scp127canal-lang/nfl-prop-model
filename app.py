@@ -452,13 +452,13 @@ def explorer_tab(version: str, settings: state.Settings) -> None:
                   help=f"Prob. del modelo (over {main_line:g}) menos la prob. sin vig del mercado a la misma "
                        "línea, en pp. " + (f"Referencia: {fair_src}." if fair_src
                                            else "Sin libros con ambos lados a esta línea."))
-        m5.metric("Mínimo Aceptable en Draftea", ui.fmt_american(floor),
-                  help=f"Peor momio al over {main_line:g} que todavía deja ≥ {min_edge:g} pp de edge "
-                       "sobre la prob. del modelo")
-        delta = (f" ({100 * (over - state.bt.p_over(x0, main_line)[0]):+.1f} pp vs proyección)"
-                 if overrides else "")
-        st.caption(f"Línea principal **over {main_line:g}** · P(over) {over:.1%}{delta} · "
-                   f"10th–90th pct {np.percentile(x, 10):.0f}–{np.percentile(x, 90):.0f}")
+        m5.metric(f"P(OVER {main_line:g})", f"{over:.1%}",
+                  f"{100 * (over - state.bt.p_over(x0, main_line)[0]):+.1f} pp vs proj." if overrides else None,
+                  help=f"Porcentaje de las {len(x):,} simulaciones Monte Carlo que superan la línea activa "
+                       f"({main_line:g}). Un push (resultado exactamente en la línea) no cuenta como over.")
+        st.caption(f"Línea activa **{main_line:g}** · Mínimo aceptable en Draftea (over) **{ui.fmt_american(floor)}** "
+                   f"(≥ {min_edge:g} pp de edge) · 10th–90th pct {np.percentile(x, 10):.0f}–"
+                   f"{np.percentile(x, 90):.0f}")
         name = str(player["player_name"])
         st.plotly_chart(ui.sim_histogram(x, lines, state.STAT_LABELS.get(stat, stat), name, main_line),
                         width="stretch", key="exp_hist")
