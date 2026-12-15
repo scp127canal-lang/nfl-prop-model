@@ -390,6 +390,12 @@ def explorer_tab(version: str, settings: state.Settings) -> None:
     pid = c2.selectbox("Player", pool["gsis_id"], key="exp_player", format_func=labels.get)
     # context pills right under the selectors (Snap / Usage is appended once overrides are known)
     strip = ui.match_context_strip(base_sim, weather, game)
+    # team points come from the sidebar-adjusted base sim (injuries / starting QB / re-run); usage sliders
+    # only reshuffle shares inside a team, so they never move the scoreboard
+    away_t, home_t = str(game["away_team"]), str(game["home_team"])
+    board = (state.gs.scoreboard_projection(base_sim.teams[away_t]["points"], base_sim.teams[home_t]["points"])
+             if {away_t, home_t} <= set(base_sim.teams) else None)
+    ui.scoreboard_card(board, away_t, home_t)
     player = pool.set_index("gsis_id").loc[pid].copy()
     player["gsis_id"] = pid
     _team_adjustment_note(base_sim, str(player["team"]), labels)

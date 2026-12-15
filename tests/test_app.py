@@ -506,6 +506,15 @@ def test_explorer_pricing_cards_and_context_strip(env, no_network):
     badges = [m.value for m in at.markdown if "-badge[" in m.value]       # st.badge renders as markdown
     assert any("Total" in b for b in badges) and any("baja" in b for b in badges)
     assert any("Snap" in b and "Tgt" in b for b in badges)
+    # scoreboard projection card: projected points + win % per side, then the top 5 exact scores
+    home, away = env["home"], env["away"]
+    names = [m.label for m in at.metric]
+    j = names.index(f"{away} · visitante")
+    assert names[j:j + 4] == [f"{away} · visitante", f"Win {away}", f"Win {home}", f"{home} · local"]
+    wins = [float(next(m for m in at.metric if m.label == f"Win {t}").value.rstrip("%")) for t in (away, home)]
+    assert 0 < sum(wins) <= 100.05
+    chips = [m.value for m in at.markdown if m.value.startswith(f"**{home} ") and m.value.endswith(f" {away}**")]
+    assert len(chips) == 5
     fig = at.get("plotly_chart")[0].proto.spec
     assert "#00D47E" in fig and "Med: " in fig and "10th" in fig and "Line: 2.5" in fig
     assert no_network == []

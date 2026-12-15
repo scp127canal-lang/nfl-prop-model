@@ -46,6 +46,10 @@ CSS = f"""
 /* context pills under the Game / Player selectors */
 .st-key-match_context [data-testid="stMarkdownContainer"] span {{ padding: 0.28rem 0.75rem; border-radius: 999px;
     border: 1px solid {CARD_BORDER}; font-size: 0.8rem; }}
+/* scoreboard projection card */
+.st-key-scoreboard {{ background: {SURFACE}; }}
+.st-key-scoreboard_top [data-testid="stVerticalBlockBorderWrapper"] {{ background: {PAPER}; padding: 0.15rem 0.2rem;
+    text-align: center; min-width: 7.5rem; }}
 /* market pills (Stat) */
 .st-key-exp_stat_pills button {{ border-radius: 999px; }}
 @media (max-width: 640px) {{
@@ -210,6 +214,42 @@ def match_context_strip(sim, weather: dict | None, game: dict | None = None):
     row = st.container(horizontal=True, gap="small", key="match_context")
     context_pills(match_context(sim, weather, game), row)
     return row
+
+
+# ======================================================================================
+# Scoreboard projection (most likely final score)
+# ======================================================================================
+def score_label(home: str, away: str, home_pts: int, away_pts: int) -> str:
+    """'KC 24 – 20 BUF' (home first)."""
+    return f"{home} {home_pts} – {away_pts} {away}"
+
+
+def scoreboard_card(board: dict | None, away: str, home: str) -> None:
+    """Projected score + win probability per team, then the top exact scores as small chips.
+
+    ``board`` is ``game_sim.scoreboard_projection`` output (None = no team points simulated)."""
+    with st.container(border=True, key="scoreboard"):
+        st.markdown("**🎯 Resultado Más Probable del Partido** · <span class='small-note'>Scoreboard Projection"
+                    "</span>", unsafe_allow_html=True)
+        if not board:
+            st.caption("Sin puntos de equipo simulados para este partido.")
+            return
+        n = board["n_trials"]
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric(f"{away} · visitante", f"{board['away_mean']:.1f}",
+                  help=f"Puntos promedio de {away} en {n:,} simulaciones · mediana {board['away_median']:.0f}")
+        c2.metric(f"Win {away}", f"{board['p_away']:.1%}", help=f"P({away} > {home}) en las simulaciones")
+        c3.metric(f"Win {home}", f"{board['p_home']:.1%}", help=f"P({home} > {away}) en las simulaciones")
+        c4.metric(f"{home} · local", f"{board['home_mean']:.1f}",
+                  help=f"Puntos promedio de {home} en {n:,} simulaciones · mediana {board['home_median']:.0f}")
+        st.caption(f"Proyección **{away} {board['away_mean']:.1f} — {home} {board['home_mean']:.1f}** · mediana "
+                   f"{away} {board['away_median']:.0f} – {board['home_median']:.0f} {home} · empate "
+                   f"{board['p_tie']:.1%} · Top {len(board['top_scores'])} marcadores exactos:")
+        with st.container(horizontal=True, gap="small", key="scoreboard_top"):
+            for s in board["top_scores"]:
+                with st.container(border=True):
+                    st.markdown(f"**{score_label(home, away, s['home'], s['away'])}**")
+                    st.caption(f"{s['prob']:.1%} · justo {fmt_american(s['fair_american'])}")
 
 
 # ======================================================================================

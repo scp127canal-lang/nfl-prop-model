@@ -1109,6 +1109,10 @@ class SimResult:
     def fair_american(p: float) -> float:
         return -100 * p / (1 - p) if p >= 0.5 else 100 * (1 - p) / p
 
+    def scoreboard(self, away_team: str, home_team: str, top: int = 5) -> dict[str, Any]:
+        """:func:`scoreboard_projection` for this game's simulated team points."""
+        return scoreboard_projection(self.teams[away_team]["points"], self.teams[home_team]["points"], top)
+
     def summary(self) -> pd.DataFrame:
         rows = []
         for pid, stats in self.stats.items():
@@ -1119,6 +1123,30 @@ class SimResult:
                              "median": float(np.median(arr)), "p10": float(np.percentile(arr, 10)),
                              "p90": float(np.percentile(arr, 90))})
         return pd.DataFrame(rows)
+
+
+def scoreboard_projection(away_points: np.ndarray, home_points: np.ndarray, top: int = 5) -> dict[str, Any]:
+    """Projected scoreboard from simulated team points (one value per trial, same trial order).
+
+    Points are rounded to whole NFL scores. Returns mean / median per side, win / tie
+    probabilities (``p_away + p_home + p_tie == 1``) and the ``top`` most frequent exact scores,
+    most frequent first (ties broken by the higher combined score, then home points), each with
+    its share of trials and fair American odds."""
+    away = np.rint(np.asarray(away_points, dtype=float)).astype(int)
+    home = np.rint(np.asarray(home_points, dtype=float)).astype(int)
+    if away.shape != home.shape or away.size == 0:
+        raise ValueError("away_points and home_points must be non-empty and the same length")
+    n = away.size
+    pairs, counts = np.unique(np.stack([away, home], axis=1), axis=0, return_counts=True)
+    order = np.lexsort((-pairs[:, 1], -(pairs[:, 0] + pairs[:, 1]), -counts))[:top]
+    scores = [{"away": int(pairs[i, 0]), "home": int(pairs[i, 1]), "prob": counts[i] / n,
+               "fair_american": SimResult.fair_american(counts[i] / n) if counts[i] < n else float("nan")}
+              for i in order]
+    return {"n_trials": n,
+            "away_mean": float(away.mean()), "home_mean": float(home.mean()),
+            "away_median": float(np.median(away)), "home_median": float(np.median(home)),
+            "p_away": float((away > home).mean()), "p_home": float((home > away).mean()),
+            "p_tie": float((away == home).mean()), "top_scores": scores}
 
 
 def _points_var(n: int, lam_td: float, lam_fg: float) -> float:
