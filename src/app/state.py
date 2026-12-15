@@ -34,6 +34,7 @@ import streamlit as st
 from src.evaluation import backtest as bt
 from src.evaluation import devig as dv
 from src.evaluation import journal as jr
+from src.evaluation import snapshot_clv as sc
 from src.ingestion import live_injuries as li
 from src.ingestion import odds_client as oc
 from src.ingestion import weather_client as wc
@@ -1182,6 +1183,13 @@ def cached_journal_report(version: str, journal_ver: str, devig_method: str) -> 
         return journal
     with connect() as con:
         return jr.journal_report(con, journal, devig_method)
+
+
+@st.cache_data(show_spinner=False, ttl=300)
+def cached_snapshot_clv(version: str) -> pd.DataFrame:
+    """Per-selection open/close CLV from ``odds_snapshots`` (one snapshot per Pull Live Odds)."""
+    with connect() as con:
+        return sc.selection_clv(sc.load_snapshots(con))
 
 
 @st.cache_data(show_spinner=False)

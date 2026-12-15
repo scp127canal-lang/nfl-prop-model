@@ -51,11 +51,16 @@ Game environment: ``pace_multiplier = 1 + (market_total - 44.5) x 0.012`` (clipp
 sets team points (and so total TDs) through ``pred_points``; the multiplier only tilts the mix
 toward passing in projected shootouts (total >= 48.5) and toward the run in low-total games.
 
+Game script: in each trial the lead back's (RB1) carry share is scaled by the simulated final
+margin -- x0.93 when his team wins by > 7 or loses by > 10, renormalized to mean 1 -- and the
+difference goes to the other non-QB runners (``game_script_multiplier``; 2021-26 data: RB1 keeps
+the most of the carries in close games, backups take garbage time in blowouts either way).
+
 TD dispersion: ``td_alpha`` (default 0 = off) switches team TD counts to Gamma-Poisson. Real team
 and QB pass TDs are slightly *under*-dispersed (Var/mean ~ 0.88, 2021-25), so it stays off.
 
 Defense vs. position (``defense_vs_position`` table, ``team_ratings``): what the opposing defense
-allowed per opportunity to each position over its last 5 games, as a factor in [0.90, 1.10].
+allowed per opportunity to each position over its last 6 games, as a factor in [0.92, 1.08].
 WR / TE / RB receiving efficiency uses ``sqrt(position factor x QB passing factor)`` (split like
 the other efficiency changes: ``catch_rate x f^0.4``, ``ypr x f^0.6``), so the QB's passing
 yards (the sum over his receivers) carry the overall pass defense; RB / QB rushing scale yards
@@ -83,6 +88,8 @@ import duckdb
 import numpy as np
 import pandas as pd
 from scipy.special import expit, logit
+
+from src.features import team_ratings as _tr
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +149,17 @@ PACE_VOLUME_FRACTION = 0.5
 # 2021-25 team pass TDs have Var/mean ~ 0.89 and QB pass TDs ~ 0.87, i.e. *under*-dispersed, which
 # the binomial scoring matched to ``sd_points`` already reproduces. Kept as an opt-in.
 TD_DISPERSION_ALPHA = 0.0
+# Game script -> RB1 carry share, per trial, from the simulated final margin. The team's carries already
+# follow the margin (``beta_pass_rate``); this only moves how they're split. 2021-26 (RB1 with a pre-game
+# carry share >= 0.30, share of non-QB carries, realized / expected): close games (-10..+7) 1.04, team
+# up by > 7 0.97, down by > 10 0.97 -> x0.93 in both blowout directions (backups take garbage-time
+# carries; RB1's *count* still rises when leading because team carries do). Multipliers are
+# renormalized to mean 1 over the trials, so RB1's expected share (and the bias calibration) is kept.
+GAME_SCRIPT_LEAD_MARGIN = 7.0
+GAME_SCRIPT_TRAIL_MARGIN = 10.0
+GAME_SCRIPT_RB1_LEAD = 0.93
+GAME_SCRIPT_RB1_TRAIL = 0.93
+GAME_SCRIPT_MIN_RB1_SHARE = 0.30
 # Volume / efficiency calibration: multipliers on the sim's *inputs* (never on its outputs), so team
 # plays, carries, targets and points are unchanged, the QB's lines stay the sums over his receivers
 # and TDs stay tied to points. Fitted by ``scripts/diagnose_prop_bias.py fit --train 2024 2025
@@ -168,6 +186,7 @@ MARKET_STATS = {
     "player_1st_td": "first_td", "player_rush_reception_yds": "rush_reception_yds",
 }
 DVP_TABLE = "defense_vs_position"     # built by src.features.team_ratings.build_defense_vs_position
+DVP_FACTOR_BOUNDS = (_tr.DVP_MIN_FACTOR, _tr.DVP_MAX_FACTOR)
 
 
 # ======================================================================================
@@ -942,10 +961,13 @@ def apply_defense_vs_position(players: pd.DataFrame, factors: Mapping[str, Mappi
     Returns the players and, per team, the effective multipliers applied (``WR_rec``, ``RB_rush`` ...)."""
     df = players.copy()
     applied: dict[str, dict[str, float]] = {}
+    lo, hi = DVP_FACTOR_BOUNDS
     for team, f in (factors or {}).items():
         m = df["team"] == team
         if not m.any():
             continue
+        # re-clip: a table built with older (wider) bounds must not exceed the current ones
+        f = {k: float(np.clip(float(v), lo, hi)) for k, v in f.items() if k != "games"}
         qb_pass = float(f.get("qb_pass", 1.0))
         eff: dict[str, float] = {"QB_pass": qb_pass}
         for pos, metric in DVP_REC_METRIC.items():
@@ -1150,10 +1172,51 @@ def simulate_points(team_params: Mapping[str, TeamParams], n_trials: int, rng: n
     return tds, fgs, pts
 
 
+def rb1_index(positions: Sequence[str], carry_shares: np.ndarray, min_share: float = GAME_SCRIPT_MIN_RB1_SHARE
+              ) -> int | None:
+    """Column of the team's lead back (highest carry share among RB/FB, at least ``min_share``)."""
+    shares = np.asarray(carry_shares, float)
+    rb = [j for j, pos in enumerate(positions) if pos in ("RB", "FB")]
+    if not rb:
+        return None
+    j = max(rb, key=lambda i: shares[i])
+    return j if shares[j] >= min_share else None
+
+
+def game_script_multiplier(margin: np.ndarray, lead: float = GAME_SCRIPT_RB1_LEAD,
+                           trail: float = GAME_SCRIPT_RB1_TRAIL) -> np.ndarray:
+    """Per-trial RB1 carry-share multiplier from the team's simulated final margin, renormalized to
+    mean 1 over the trials (so only the *spread* across game scripts changes, not RB1's mean share)."""
+    margin = np.asarray(margin, float)
+    m = np.where(margin > GAME_SCRIPT_LEAD_MARGIN, lead, np.where(margin < -GAME_SCRIPT_TRAIL_MARGIN, trail, 1.0))
+    return m / m.mean() if m.size and m.mean() > 0 else np.ones_like(m)
+
+
+def apply_game_script(weights: np.ndarray, rb1: int | None, mult: np.ndarray, fixed: Sequence[int] = ()
+                      ) -> np.ndarray:
+    """Scale column ``rb1`` of the (trials x players) carry weights by ``mult`` and hand the difference
+    to the other non-``fixed`` columns (backups, 'other') in proportion to their weight, so every
+    trial's total weight -- and the QB's share -- is unchanged."""
+    if rb1 is None:
+        return weights
+    w = np.array(weights, float, copy=True)
+    old = w[:, rb1].copy()
+    w[:, rb1] = old * mult
+    others = np.ones(w.shape[1], bool)
+    others[[rb1, *fixed]] = False
+    pool = w[:, others].sum(axis=1)
+    delta = old - w[:, rb1]
+    ok = pool > 0
+    w[np.ix_(ok, others)] *= (1 + delta[ok] / pool[ok])[:, None]
+    w[~ok, rb1] = old[~ok]            # nobody to take / give the carries: leave the trial as it was
+    return np.clip(w, 0.0, None)
+
+
 def simulate(players: pd.DataFrame, team_params: Mapping[str, TeamParams], n_trials: int = N_TRIALS,
              seed: int | None = None, game_id: str = "", allocation: str = "constrained",
-             td_alpha: float = TD_DISPERSION_ALPHA) -> SimResult:
-    """Pure vectorized simulator (no DB access). ``td_alpha``: see :func:`simulate_points`."""
+             td_alpha: float = TD_DISPERSION_ALPHA, game_script: bool = True) -> SimResult:
+    """Pure vectorized simulator (no DB access). ``td_alpha``: see :func:`simulate_points`;
+    ``game_script``: couple RB1's carry share to the simulated margin (:func:`game_script_multiplier`)."""
     if allocation not in ("constrained", "independent_nb"):
         raise ValueError("allocation must be 'constrained' or 'independent_nb'")
     rng = np.random.default_rng(seed)
@@ -1194,13 +1257,18 @@ def simulate(players: pd.DataFrame, team_params: Mapping[str, TeamParams], n_tri
         c_shares = np.append(cshare, other_c)
         kt = np.array([NB_K_TARGETS.get(x, 15.0) for x in positions])
         kc = np.array([NB_K_CARRIES.get(x, 8.0) for x in positions])
+        c_weights = np.broadcast_to(c_shares, (T, P + 1))
+        rb1 = rb1_index(positions[:P], cshare) if game_script else None
+        if rb1 is not None:
+            qbs = [j for j in range(P) if positions[j] == "QB"]
+            c_weights = apply_game_script(c_weights, rb1, game_script_multiplier(pts[t] - pts[o]), fixed=qbs)
         if allocation == "constrained":
             team_targets = rng.binomial(attempts, p.target_rate)
             targets = _allocate(rng, team_targets, rng.gamma(kt, 1.0 / kt, (T, P + 1)) * t_shares)
-            carries = _allocate(rng, team_carries, rng.gamma(kc, 1.0 / kc, (T, P + 1)) * c_shares)
+            carries = _allocate(rng, team_carries, rng.gamma(kc, 1.0 / kc, (T, P + 1)) * c_weights)
         else:
             targets = np.stack([_nb(rng, t_shares[j] * target_mean, kt[j]) for j in range(P + 1)], axis=1)
-            carries = np.stack([_nb(rng, c_shares[j] * team_carries, kc[j]) for j in range(P + 1)], axis=1)
+            carries = np.stack([_nb(rng, c_weights[:, j] * team_carries, kc[j]) for j in range(P + 1)], axis=1)
         receptions = np.zeros_like(targets)
         rec_yds = np.zeros((T, P + 1))
         rec_long = np.zeros((T, P + 1))
@@ -1383,7 +1451,7 @@ def simulate_game(game_id: str, usage_overrides: Mapping[str, Mapping[str, Any]]
                   allocation: str = "constrained", depth: Mapping[str, Any] | None = None,
                   weather: Mapping[str, Any] | None = None, defense_adjust: bool = True,
                   td_alpha: float = TD_DISPERSION_ALPHA,
-                  calibration: Mapping[str, float] | None = None) -> SimResult:
+                  calibration: Mapping[str, float] | None = None, game_script: bool = True) -> SimResult:
     """Simulate ``game_id`` ``n_trials`` times and return full per-player stat arrays.
 
     ``usage_overrides`` example::
@@ -1438,7 +1506,7 @@ def simulate_game(game_id: str, usage_overrides: Mapping[str, Mapping[str, Any]]
         adjustments.setdefault(team, {})["dvp"] = eff
     players = apply_calibration(players, params, cal)
     res = simulate(players, params, n_trials=n_trials, seed=seed, game_id=game_id, allocation=allocation,
-                   td_alpha=td_alpha)
+                   td_alpha=td_alpha, game_script=game_script)
     res.adjustments = adjustments
     return res
 

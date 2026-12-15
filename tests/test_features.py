@@ -351,6 +351,43 @@ def test_volume_ewma_tracks_a_late_role_increase():
     assert st["targets_per_game_ewm5"].iloc[-1] > np.mean(targets) + 1.0
 
 
+def _qb_stats(carry_shares, gid="QB1", pos="QB"):
+    n = len(carry_shares)
+    stats = pd.DataFrame({"gsis_id": gid, "team": "AAA", "game_id": [f"{gid}_g{i}" for i in range(n)],
+                          "game_date": pd.date_range("2026-09-10", periods=n, freq="7D"),
+                          "carry_share": carry_shares, "targets": 0, "pass_attempts": 30, "snap_share": 1.0})
+    for c in pu.SHARE_METRICS + ("rec_yards", "routes", "ryoe", "designed_carries"):
+        if c not in stats:
+            stats[c] = 0.1
+    return stats
+
+
+def test_qb_carry_share_uses_long_ewma_after_a_zero_carry_game():
+    """A running QB (0.18 share for 8 games) has one 0-carry game: span 3 halves, spans 8/12 lose 15-25%."""
+    shares = [0.18] * 8 + [0.0]
+    st = pu.ewma_state(pd.concat([_qb_stats(shares), _qb_stats(shares, "RB1", "RB")]), spans=(3, 5))
+    last = st[st.gsis_id == "QB1"].iloc[-1]
+    s = pd.Series(shares)
+    assert last["carry_share_ewm8"] == pytest.approx(s.ewm(span=8, min_periods=1).mean().iloc[-1])
+    assert last["carry_share_ewm12"] == pytest.approx(s.ewm(span=12, min_periods=1).mean().iloc[-1])
+    assert last["carry_share_ewm3"] == pytest.approx(0.09, rel=0.01)
+    assert last["carry_share_ewm8"] > 1.4 * last["carry_share_ewm3"] and last["carry_share_ewm12"] > 0.14
+
+    panel = st.groupby("gsis_id").tail(1).assign(position=lambda d: np.where(d.gsis_id == "QB1", "QB", "RB"))
+    out = pu.apply_qb_long_carry_ewma(panel).set_index("gsis_id")
+    assert out.at["QB1", "carry_share_ewm3"] == pytest.approx(last["carry_share_ewm8"])
+    assert out.at["QB1", "carry_share_ewm5"] == pytest.approx(last["carry_share_ewm12"])
+    rb = panel.set_index("gsis_id").loc["RB1"]
+    assert out.at["RB1", "carry_share_ewm3"] == pytest.approx(rb["carry_share_ewm3"])   # other positions untouched
+
+
+def test_player_features_qb_rows_carry_the_long_ewma(full_player):
+    qb = full_player[(full_player.position == "QB") & full_player["carry_share_ewm8"].notna()]
+    assert len(qb) > 0
+    assert np.allclose(qb["carry_share_ewm3"], qb["carry_share_ewm8"])
+    assert np.allclose(qb["carry_share_ewm5"], qb["carry_share_ewm12"])
+
+
 def test_route_participation_and_snap_share(full_player):
     wk = full_player[(full_player.week == 6) & full_player.eligible].set_index("gsis_id")
     assert wk.loc["DET_WR1", "route_participation_ewm5"] == pytest.approx(1.0)

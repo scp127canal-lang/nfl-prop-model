@@ -184,10 +184,10 @@ def build_team_features(con: duckdb.DuckDBPyConnection, windows: Sequence[int] =
 # multiplier in [DVP_MIN_FACTOR, DVP_MAX_FACTOR] that ``game_sim`` applies to the opposing
 # offense's efficiency. Point-in-time: a game only sees the defense's games strictly before its
 # date, and the league baseline is built from games strictly before that date too.
-DVP_WINDOW = 5
+DVP_WINDOW = 6
 DVP_WEIGHT = 0.5               # factor = 1 + weight x (shrunk ratio - 1): half of the measured gap
-DVP_MIN_FACTOR = 0.90
-DVP_MAX_FACTOR = 1.10
+DVP_MIN_FACTOR = 0.92
+DVP_MAX_FACTOR = 1.08
 DVP_TABLE = "defense_vs_position"
 # metric -> (offensive positions, yards column, opportunities column, shrinkage pseudo-opportunities)
 DVP_METRICS: dict[str, tuple[tuple[str, ...], str, str, float]] = {

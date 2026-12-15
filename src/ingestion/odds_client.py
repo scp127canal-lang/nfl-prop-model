@@ -36,6 +36,7 @@ from typing import Any, Iterable, Sequence
 
 import duckdb
 import httpx
+import numpy as np
 import pandas as pd
 from dotenv import load_dotenv
 
@@ -125,6 +126,40 @@ RAW_ODDS_COLUMNS = [
 ]
 _TS_COLUMNS = ["snapshot_ts_utc", "commence_time_utc", "bookmaker_last_update_utc",
                "market_last_update_utc", "ingested_at_utc"]
+
+# One row per (live pull snapshot, selection): Circa's no-vig line/price and the market consensus, so
+# CLV can be measured later against how the market moved between pulls (``Backtest & CLV`` tab).
+ODDS_SNAPSHOTS_DDL = """
+CREATE TABLE IF NOT EXISTS odds_snapshots (
+    snapshot_ts_utc      TIMESTAMP NOT NULL,
+    event_id             VARCHAR   NOT NULL,
+    commence_time_utc    TIMESTAMP,
+    home_team            VARCHAR,
+    away_team            VARCHAR,
+    market_key           VARCHAR   NOT NULL,
+    base_market          VARCHAR,
+    outcome_name         VARCHAR,
+    outcome_description  VARCHAR,
+    outcome_point        DOUBLE,
+    selection_key        VARCHAR   NOT NULL,
+    consensus_fair_prob  DOUBLE,    -- per-book devig averaged over every book quoting the full group
+    consensus_n_books    INTEGER,
+    best_american        DOUBLE,
+    best_book            VARCHAR,
+    circa_line           DOUBLE,    -- Circa's line for this selection (nearest line if Circa hangs another)
+    circa_american       DOUBLE,
+    circa_fair_prob      DOUBLE,    -- Circa no-vig probability at circa_line
+    devig_method         VARCHAR,
+    recorded_at_utc      TIMESTAMP NOT NULL
+)
+"""
+ODDS_SNAPSHOT_COLUMNS = [
+    "snapshot_ts_utc", "event_id", "commence_time_utc", "home_team", "away_team", "market_key", "base_market",
+    "outcome_name", "outcome_description", "outcome_point", "selection_key", "consensus_fair_prob",
+    "consensus_n_books", "best_american", "best_book", "circa_line", "circa_american", "circa_fair_prob",
+    "devig_method", "recorded_at_utc",
+]
+SNAPSHOT_DEVIG_METHOD = "shin"
 
 
 # --------------------------------------------------------------------------------------
@@ -521,7 +556,82 @@ def ingest_rows(con: duckdb.DuckDBPyConnection, rows: list[dict[str, Any]]) -> i
     return len(df)
 
 
-def ingest_files(paths: Iterable[Path], db_path: Path = DEFAULT_DB_PATH) -> int:
+def snapshot_frame(raw: pd.DataFrame, method: str = SNAPSHOT_DEVIG_METHOD,
+                   recorded_at: datetime | None = None) -> pd.DataFrame:
+    """``raw_odds``-shaped rows -> one ``odds_snapshots`` row per (snapshot, selection).
+
+    Devigged per book first (rule 5): the consensus is the across-book mean of the no-vig
+    probabilities, renormalized within the group; Circa's no-vig price comes from its own book group
+    (exact selection, else Circa's nearest line on the same player / side)."""
+    from src.evaluation import devig as dv          # lazy: keeps the client importable on its own
+    from src.models import ev_calculator as evc
+
+    if raw is None or raw.empty:
+        return pd.DataFrame(columns=ODDS_SNAPSHOT_COLUMNS)
+    raw = raw.copy()
+    for col in ("snapshot_ts_utc", "commence_time_utc"):
+        raw[col] = pd.to_datetime(raw[col], utc=True, errors="coerce").dt.tz_localize(None)
+    recorded = pd.Timestamp(recorded_at or utc_now())
+    if recorded.tzinfo is not None:
+        recorded = recorded.tz_convert("UTC").tz_localize(None)
+    frames = []
+    for ts, snap in raw.groupby("snapshot_ts_utc", sort=True):
+        snap = snap.drop_duplicates(["event_id", "bookmaker_key", "market_key", "outcome_name",
+                                     "outcome_description", "outcome_point"], keep="last")
+        d = dv.devig_book_groups(snap, method)
+        d = d[d["fair_prob_book"].notna()]
+        if d.empty:
+            continue
+        # consensus = across-book mean of no-vig probabilities, renormalized within each group
+        sel = d.groupby("selection_key", sort=False)
+        cons = sel.agg(group_key=("group_key", "first"), consensus_fair_prob=("fair_prob_book", "mean"),
+                       consensus_n_books=("bookmaker_key", "nunique")).reset_index()
+        n_sel = cons.groupby("group_key")["selection_key"].transform("size")
+        tot = cons.groupby("group_key")["consensus_fair_prob"].transform("sum")
+        cons["consensus_fair_prob"] = np.where(n_sel >= 2, cons["consensus_fair_prob"] / tot,
+                                               cons["consensus_fair_prob"])
+        best = (d.sort_values("price_decimal", ascending=False).drop_duplicates("selection_key")
+                .set_index("selection_key"))
+        info = ["event_id", "market_key", "outcome_name", "outcome_description", "outcome_point",
+                "commence_time_utc", "home_team", "away_team"]
+        cons = cons.join(best[info + ["price_american", "bookmaker_key"]], on="selection_key")
+        cons = cons.rename(columns={"price_american": "best_american", "bookmaker_key": "best_book"})
+        cons["line"] = pd.to_numeric(cons["outcome_point"], errors="coerce")
+        cons = evc.attach_circa(cons, evc.circa_quotes(snap, method))
+        cons = cons.assign(snapshot_ts_utc=ts, base_market=cons["market_key"].map(evc.base_market),
+                           devig_method=method, recorded_at_utc=recorded)
+        frames.append(cons[ODDS_SNAPSHOT_COLUMNS])
+    if not frames:
+        return pd.DataFrame(columns=ODDS_SNAPSHOT_COLUMNS)
+    return pd.concat(frames, ignore_index=True)
+
+
+def record_snapshots(con: duckdb.DuckDBPyConnection, snaps: pd.DataFrame) -> int:
+    """Append to ``odds_snapshots``. Idempotent per (snapshot_ts_utc, event_id): re-recording a pull
+    (e.g. a cached payload re-used by a later click) replaces it instead of duplicating it."""
+    con.execute(ODDS_SNAPSHOTS_DDL)
+    if snaps is None or snaps.empty:
+        return 0
+    keys = snaps[["snapshot_ts_utc", "event_id"]].drop_duplicates()
+    con.execute("BEGIN TRANSACTION")
+    try:
+        con.register("_snap_keys", keys)
+        con.execute("""DELETE FROM odds_snapshots s USING _snap_keys k
+                       WHERE s.snapshot_ts_utc = k.snapshot_ts_utc AND s.event_id = k.event_id""")
+        con.unregister("_snap_keys")
+        con.register("_snap_df", snaps)
+        con.execute(f"INSERT INTO odds_snapshots ({', '.join(ODDS_SNAPSHOT_COLUMNS)}) "
+                    f"SELECT {', '.join(ODDS_SNAPSHOT_COLUMNS)} FROM _snap_df")
+        con.unregister("_snap_df")
+        con.execute("COMMIT")
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
+    return len(snaps)
+
+
+def ingest_files(paths: Iterable[Path], db_path: Path = DEFAULT_DB_PATH, snapshot: bool = False) -> int:
+    """Ingest cached payloads into ``raw_odds``; with ``snapshot`` also record ``odds_snapshots``."""
     rows: list[dict[str, Any]] = []
     for p in paths:
         try:
@@ -531,6 +641,12 @@ def ingest_files(paths: Iterable[Path], db_path: Path = DEFAULT_DB_PATH) -> int:
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     with duckdb.connect(str(db_path)) as con:
         n = ingest_rows(con, rows)
+        if snapshot:
+            try:
+                k = record_snapshots(con, snapshot_frame(pd.DataFrame(rows, columns=RAW_ODDS_COLUMNS)))
+                logger.info("Recorded %d odds_snapshots rows", k)
+            except Exception:   # noqa: BLE001 - a snapshot failure must never lose the ingested odds
+                logger.exception("odds snapshot recording failed")
     logger.info("Ingested %d raw_odds rows into %s", n, Path(db_path).name)
     return n
 
@@ -619,7 +735,7 @@ async def run_live(api_key: str, *, markets: Sequence[str], regions: Sequence[st
         summary.credits_spent = client.credits_spent
         summary.quota = client.quota.as_dict()
 
-    summary.rows_ingested = ingest_files(files_to_ingest, db_path) if files_to_ingest else 0
+    summary.rows_ingested = ingest_files(files_to_ingest, db_path, snapshot=True) if files_to_ingest else 0
     return summary
 
 

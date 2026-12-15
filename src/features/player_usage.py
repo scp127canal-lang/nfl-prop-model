@@ -13,7 +13,7 @@ Point-in-time guarantee
 -----------------------
 Per-game stats are first computed per player-game. Exponentially weighted averages (span 3 and
 5) -- of usage shares (target / carry / snap share ...) and raw volume (``targets_per_game``,
-``pass_attempts``), never full-season means -- are then taken over each player's own game sequence, and each row picks up the EWMA state
+``pass_attempts``), never full-season means; QB carry share uses spans 8 and 12 instead -- are then taken over each player's own game sequence, and each row picks up the EWMA state
 from the player's latest game **strictly before** the row's ``game_date`` (``merge_asof`` with
 ``allow_exact_matches=False``). Same-game stats never reach that game's features. The only
 inputs about the current game are the schedule and that week's injury report, both published
@@ -115,6 +115,10 @@ RATIO_METRICS = {"yprr": ("rec_yards", "routes"), "ryoe_per_carry": ("ryoe", "de
 # Per-game raw volume averaged with EWMA (-> ``targets_per_game_ewm{span}``, ``pass_attempts_ewm{span}``):
 # recent workload in absolute terms, alongside the shares above.
 VOLUME_METRICS = {"targets": "targets_per_game", "pass_attempts": "pass_attempts"}
+# QB carry share uses longer EWMAs (-> ``carry_share_ewm8`` / ``carry_share_ewm12``), which replace the
+# span-3/5 values on QB rows (``apply_qb_long_carry_ewma``). A QB's rushing is a stable trait but noisy
+# game to game: with span 3 one 0-carry game left Josh Allen at a 0.07 carry share going into 2026 wk 12.
+QB_CARRY_SPANS: tuple[int, ...] = (8, 12)
 
 
 def _table_exists(con: duckdb.DuckDBPyConnection, table: str) -> bool:
@@ -326,7 +330,24 @@ def ewma_state(stats: pd.DataFrame, spans: Sequence[int] = SPANS) -> pd.DataFram
         for name, (num, den) in RATIO_METRICS.items():
             d = ew[den].to_numpy()
             out[f"{name}_ewm{span}"] = np.where(d > 0, ew[num].to_numpy() / np.where(d > 0, d, 1), np.nan)
+    for span in QB_CARRY_SPANS:
+        out[f"carry_share_ewm{span}"] = (values.groupby("gsis_id", sort=False)["carry_share"]
+                                         .transform(lambda x, s=span: x.ewm(span=s, min_periods=1).mean()).to_numpy())
     return out
+
+
+def apply_qb_long_carry_ewma(panel: pd.DataFrame, spans: Sequence[int] = SPANS,
+                             long_spans: Sequence[int] = QB_CARRY_SPANS) -> pd.DataFrame:
+    """On QB rows, replace ``carry_share_ewm{short}`` with the longer ``carry_share_ewm{long}`` (shortest
+    span -> shortest long span), so everything downstream (spillover, ``game_sim``'s ewm3/ewm5 blend)
+    sees the stable QB rushing share. Other positions keep the responsive short spans."""
+    panel = panel.copy()
+    qb = panel["position"].eq("QB")
+    for short, long in zip(sorted(spans), sorted(long_spans)):
+        src, dst = f"carry_share_ewm{long}", f"carry_share_ewm{short}"
+        if src in panel and dst in panel:
+            panel.loc[qb, dst] = panel.loc[qb, src]
+    return panel
 
 
 def attach_state(panel: pd.DataFrame, state: pd.DataFrame) -> pd.DataFrame:
@@ -739,6 +760,7 @@ def compute_player_features(con: duckdb.DuckDBPyConnection, spans: Sequence[int]
     panel = panel[panel["position"].isin(SKILL_POSITIONS)].copy()
     panel["position_group"] = panel["position"].map(POSITION_GROUP)
     panel = attach_state(panel, state)
+    panel = apply_qb_long_carry_ewma(panel, spans)
     panel = promote_recent_roster_rows(panel)
     panel = attach_usage_prior(panel, stats)
     panel = attach_injuries(con, panel)

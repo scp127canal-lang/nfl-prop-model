@@ -295,6 +295,49 @@ def test_high_market_total_raises_pass_tds_and_receptions():
     assert hi.teams["AAA"]["pace_multiplier"][0] == pytest.approx(1.084)
 
 
+def test_game_script_multiplier_thresholds_and_mean():
+    margin = np.array([-21.0, -11.0, -10.0, 0.0, 7.0, 8.0, 14.0, 3.0])
+    m = gs.game_script_multiplier(margin)
+    assert m.mean() == pytest.approx(1.0)
+    raw = m / m[3]                                   # relative to a close game
+    assert raw[[0, 1, 5, 6]] == pytest.approx([gs.GAME_SCRIPT_RB1_TRAIL] * 2 + [gs.GAME_SCRIPT_RB1_LEAD] * 2)
+    assert raw[[2, 4, 7]] == pytest.approx([1.0, 1.0, 1.0])     # -10 and +7 are not beyond the thresholds
+
+
+def test_apply_game_script_keeps_totals_and_qb_share():
+    w = np.tile(np.array([0.08, 0.60, 0.20, 0.10, 0.02]), (3, 1))    # QB, RB1, RB2, WR, other
+    out = gs.apply_game_script(w, 1, np.array([0.9, 1.0, 1.05]), fixed=[0])
+    assert out.sum(axis=1) == pytest.approx(w.sum(axis=1))
+    assert out[:, 0] == pytest.approx(w[:, 0])
+    assert out[:, 1] == pytest.approx([0.54, 0.60, 0.63])
+    assert out[0, 2] / out[0, 3] == pytest.approx(2.0)                   # backups gain in proportion
+    assert gs.apply_game_script(w, None, np.ones(3)) is w
+    assert gs.rb1_index(["QB", "RB", "RB", "WR"], np.array([0.1, 0.6, 0.2, 0.0])) == 1
+    assert gs.rb1_index(["QB", "RB", "RB"], np.array([0.1, 0.25, 0.25])) is None     # committee: no RB1
+
+
+def test_rb1_carry_share_follows_simulated_margin():
+    """RB1 takes fewer of his team's carries in blowouts than in close games; his mean share is kept."""
+    params = {"AAA": _params("AAA"), "BBB": _params("BBB", pred_points=20.0)}
+    on = gs.simulate(_players(), params, n_trials=N, seed=8)
+    off = gs.simulate(_players(), params, n_trials=N, seed=8, game_script=False)
+
+    def split(res):
+        margin = res.teams["AAA"]["points"] - res.teams["BBB"]["points"]
+        rb1, team = res.get("AAA_RB1", "rush_attempts"), res.teams["AAA"]["carries"]
+        qb = res.get("AAA_QB", "rush_attempts")
+        share = rb1 / np.maximum(team - qb, 1)
+        close = (margin >= -10) & (margin <= 7)
+        return share[close].mean(), share[margin > 7].mean(), share[margin < -10].mean(), rb1.sum() / (team - qb).sum()
+
+    c_on, lead_on, trail_on, all_on = split(on)
+    c_off, lead_off, trail_off, all_off = split(off)
+    assert lead_on < c_on * 0.95 and trail_on < c_on * 0.95
+    assert abs(lead_off / c_off - 1) < 0.03 and abs(trail_off / c_off - 1) < 0.03
+    assert all_on == pytest.approx(all_off, rel=0.02)
+    assert on.get("AAA_QB", "rush_attempts").mean() == pytest.approx(off.get("AAA_QB", "rush_attempts").mean(), rel=0.05)
+
+
 @pytest.mark.parametrize("allocation", ["constrained", "independent_nb"])
 def test_counts_are_overdispersed(allocation):
     res = gs.simulate(_players(), {"AAA": _params("AAA"), "BBB": _params("BBB")}, n_trials=N, seed=2,

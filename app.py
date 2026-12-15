@@ -569,9 +569,54 @@ def journal_section(version: str, settings: state.Settings) -> None:
         ui.journal_tables(summary, report)
 
 
+def snapshot_section(version: str) -> None:
+    """📸 Line moves & CLV between the odds snapshots recorded on every Pull Live Odds."""
+    with st.container(border=True):
+        st.markdown("#### 📸 Snapshots de cuotas: movimiento de línea & CLV histórico")
+        clv = state.cached_snapshot_clv(version)
+        if clv.empty:
+            st.info("Aún no hay snapshots. Cada **Pull Live Odds** guarda uno en `odds_snapshots` "
+                    "(línea y precio sin vig de Circa + consenso del mercado).")
+            return
+        multi = clv[clv["n_snapshots"] >= 2]
+        by_mkt = state.sc.clv_by_market(clv)
+        total = by_mkt[by_mkt["base_market"] == "All"]
+        t = total.iloc[0] if len(total) else None
+        ui.kpi_row([
+            ("Selecciones registradas", f"{len(clv):,}", "Cotizadas en al menos un snapshot antes del kickoff"),
+            ("Con apertura y cierre", f"{len(multi):,}", "Cotizadas en ≥ 2 snapshots (Pull Live Odds) antes del kickoff"),
+            ("CLV mejor precio inicial", f"{t['avg_clv_best_pct']:+.2f}%" if t is not None else "—",
+             "EV del mejor momio del primer snapshot con la prob. sin vig del consenso al cierre"),
+            ("CLV Circa", f"{t['avg_clv_circa_pct']:+.2f}%" if t is not None and pd.notna(t["avg_clv_circa_pct"]) else "—",
+             "Precio de apertura de Circa contra su prob. sin vig al cierre (misma línea)"),
+        ])
+        if by_mkt.empty:
+            st.caption("Con un solo snapshot por selección todavía no hay cierre que comparar.")
+            return
+        st.dataframe(by_mkt, hide_index=True, width="stretch", column_config={
+            "base_market": "Mercado", "selections": "Selecciones",
+            "avg_move_pp": st.column_config.NumberColumn("Mov. prom. pp", format="%+.2f"),
+            "avg_abs_move_pp": st.column_config.NumberColumn("|Mov.| prom. pp", format="%.2f"),
+            "avg_clv_best_pct": st.column_config.NumberColumn("CLV mejor precio %", format="%+.2f"),
+            "beat_close_pct": st.column_config.NumberColumn("Le gana al cierre", format="%.1f%%"),
+            "circa_n": "Circa (misma línea)",
+            "avg_clv_circa_pct": st.column_config.NumberColumn("CLV Circa %", format="%+.2f")})
+        with st.expander("Mayores movimientos"):
+            top = multi.reindex(multi["consensus_move_pp"].abs().sort_values(ascending=False).index).head(50)
+            st.dataframe(top[["away_team", "home_team", "market_key", "outcome_description", "outcome_name",
+                              "outcome_point", "n_snapshots", "open_consensus", "close_consensus",
+                              "consensus_move_pp", "open_best_american", "open_best_book", "clv_best_pct"]],
+                         hide_index=True, width="stretch", column_config={
+                             "open_consensus": st.column_config.NumberColumn(format="%.3f"),
+                             "close_consensus": st.column_config.NumberColumn(format="%.3f"),
+                             "consensus_move_pp": st.column_config.NumberColumn(format="%+.2f"),
+                             "clv_best_pct": st.column_config.NumberColumn(format="%+.2f")})
+
+
 def backtest_tab(version: str, settings: state.Settings) -> None:
     st.subheader("Backtest & CLV Performance")
     journal_section(version, settings)
+    snapshot_section(version)
     runs = state.cached_backtest_runs(version)
     if runs.empty:
         st.info("No backtest runs yet. Run `python -m src.evaluation.backtest`.")

@@ -75,15 +75,31 @@ def test_apply_defense_vs_position_scales_efficiency():
     players = pd.DataFrame({"gsis_id": ["wr", "rb", "qb", "opp"], "team": ["A", "A", "A", "B"],
                             "position": ["WR", "RB", "QB", "WR"], "catch_rate": [0.6, 0.75, 0.5, 0.6],
                             "ypr": [12.0, 7.0, 8.0, 12.0], "ypc": [6.0, 4.0, 5.0, 6.0]})
-    f = {"A": {"wr_rec": 1.10, "qb_pass": 1.05, "rb_rush": 0.90, "qb_rush": 1.0, "rb_rec": 1.0, "te_rec": 1.0}}
+    f = {"A": {"wr_rec": 1.07, "qb_pass": 1.05, "rb_rush": 0.93, "qb_rush": 1.0, "rb_rec": 1.0, "te_rec": 1.0}}
     out, applied = gs.apply_defense_vs_position(players, f)
     o = out.set_index("gsis_id")
-    rec = np.sqrt(1.10 * 1.05)
+    rec = np.sqrt(1.07 * 1.05)
     assert o.at["wr", "ypr"] == pytest.approx(12.0 * rec ** 0.6) and o.at["wr", "catch_rate"] == pytest.approx(0.6 * rec ** 0.4)
-    assert o.at["rb", "ypc"] == pytest.approx(3.6) and o.at["qb", "ypc"] == pytest.approx(5.0)
+    assert o.at["rb", "ypc"] == pytest.approx(4.0 * 0.93) and o.at["qb", "ypc"] == pytest.approx(5.0)
     assert o.at["opp", "ypr"] == 12.0                                   # other team untouched
-    assert applied["A"]["WR_rec"] == pytest.approx(rec) and applied["A"]["RB_rush"] == pytest.approx(0.9)
+    assert applied["A"]["WR_rec"] == pytest.approx(rec) and applied["A"]["RB_rush"] == pytest.approx(0.93)
     assert gs.apply_defense_vs_position(players, {})[1] == {}
+
+
+def test_dvp_uses_six_games_and_soft_bounds():
+    assert tr.DVP_WINDOW == 6
+    assert (tr.DVP_MIN_FACTOR, tr.DVP_MAX_FACTOR) == (0.92, 1.08)
+    assert gs.DVP_FACTOR_BOUNDS == (0.92, 1.08)
+
+
+def test_apply_defense_vs_position_reclips_stale_factors():
+    """A table built with the old (0.90, 1.10) bounds can't push a player beyond +-8%."""
+    players = pd.DataFrame({"gsis_id": ["wr", "rb"], "team": ["A", "A"], "position": ["WR", "RB"],
+                            "catch_rate": [0.6, 0.75], "ypr": [12.0, 7.0], "ypc": [6.0, 4.0]})
+    f = {"A": {"wr_rec": 1.10, "qb_pass": 1.10, "rb_rush": 0.85, "games": 6.0}}
+    out, applied = gs.apply_defense_vs_position(players, f)
+    assert applied["A"]["WR_rec"] == pytest.approx(1.08) and applied["A"]["RB_rush"] == pytest.approx(0.92)
+    assert out.set_index("gsis_id").at["rb", "ypc"] == pytest.approx(4.0 * 0.92)
 
 
 def test_simulate_game_uses_dvp_and_prices_rush_reception(dvp_db):
