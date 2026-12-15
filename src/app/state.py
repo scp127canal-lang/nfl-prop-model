@@ -959,6 +959,40 @@ def player_book_lines(odds: pd.DataFrame, game_id: str, gsis_id: str, stat: str,
     return out[cols].sort_values(["line", "bookmaker_key"]).reset_index(drop=True)
 
 
+def main_line_fair_prob(lines: pd.DataFrame, line: float, method: str = "shin",
+                        sharp_priority: Sequence[str] = dv.SHARP_BOOKS) -> tuple[float, str | None]:
+    """Devigged market P(over) at ``line`` (rule 5): the first sharp book quoting both sides there,
+    else the median across books. ``(nan, None)`` when no book prices both sides of that line."""
+    if lines is None or lines.empty:
+        return float("nan"), None
+    d = lines[(lines["line"] == line) & ~lines["is_alternate"].astype(bool)].dropna(subset=["Over", "Under"])
+    if d.empty:
+        return float("nan"), None
+    fair = {str(r.bookmaker_key): float(dv.devig_american([r.Over, r.Under], method)[0]) for r in d.itertuples()}
+    for book in sharp_priority:
+        if book in fair:
+            return fair[book], book
+    return float(np.median(list(fair.values()))), "consensus"
+
+
+ALL_PLAYERS = "Todos los jugadores"
+_SIDE_SUFFIXES = (" Over", " Under", " Yes", " No")
+
+
+def shop_player_name(label: str) -> str:
+    """Line-shop row label ("Name Over 4.5", "Name Yes") -> player name."""
+    for suffix in _SIDE_SUFFIXES:
+        i = label.rfind(suffix)
+        if i > 0 and (i + len(suffix) == len(label) or label[i + len(suffix)] == " "):
+            return label[:i]
+    return label
+
+
+def shop_players(price_index: Sequence[str]) -> list[str]:
+    """Dropdown options for the Line Shopper: every player quoted in the market, alphabetical."""
+    return sorted({shop_player_name(str(lbl)) for lbl in price_index})
+
+
 def line_probabilities(x: np.ndarray, lines: Sequence[float]) -> pd.DataFrame:
     rows = []
     for ln in sorted(set(float(v) for v in lines)):

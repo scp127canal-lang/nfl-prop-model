@@ -14,24 +14,39 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-SURFACE = "#1a1a19"
-PAPER = "#121211"
-TEXT = "#f0efec"
-TEXT_2 = "#c3c2b7"
-GRID = "#2c2c2a"
-SERIES = ["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#0ca30c", "#9085e9", "#e66767"]
-GOOD, BAD, WARN = "#0ca30c", "#e66767", "#c98500"
+SURFACE = "#161B22"
+PAPER = "#0E1117"
+TEXT = "#E6EDF3"
+TEXT_2 = "#8B949E"
+GRID = "#21262D"
+CARD_BORDER = "rgba(255,255,255,0.08)"
+EMERALD, AMBER = "#00D47E", "#FFB020"
+SERIES = ["#58A6FF", "#FF7B72", "#00D47E", "#FFB020", "#F778BA", "#39C5CF", "#D2A8FF", "#E3B341"]
+GOOD, BAD, WARN = EMERALD, "#FF5C5C", AMBER
 FONT = "Inter, Segoe UI, system-ui, sans-serif"
 
 CSS = f"""
 <style>
 /* clear Streamlit's fixed header so it never clips the tabs (mobile + desktop) */
-.block-container {{ padding-top: 3.5rem !important; padding-bottom: 2rem; }}
-[data-testid="stMetricValue"] {{ font-size: 1.45rem; }}
-[data-testid="stMetricLabel"] p {{ color: {TEXT_2}; }}
+.block-container {{ padding-top: 3rem !important; padding-bottom: 2rem;
+                    padding-left: clamp(0.75rem, 3vw, 3rem); padding-right: clamp(0.75rem, 3vw, 3rem); }}
+/* KPI cards: terminal-style tiles */
+[data-testid="stMetric"] {{ background: {SURFACE}; border: 1px solid {CARD_BORDER}; border-radius: 12px;
+                            padding: 0.7rem 0.95rem; height: 100%; }}
+[data-testid="stMetricLabel"] p {{ color: {TEXT_2}; font-size: 0.74rem; font-weight: 500;
+                                   letter-spacing: 0.05em; text-transform: uppercase; }}
+[data-testid="stMetricValue"] {{ font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }}
+/* bordered containers (screener cards, sections) share the card look */
+[data-testid="stVerticalBlockBorderWrapper"] {{ border-color: {CARD_BORDER} !important; border-radius: 14px; }}
+.stButton button[kind="primary"], .stButton button[kind="primary"] p {{ color: {PAPER}; font-weight: 600; }}
+.stTabs [data-baseweb="tab"] p {{ font-weight: 600; }}
 .small-note {{ color: {TEXT_2}; font-size: 0.85rem; }}
 .pill {{ display:inline-block; padding: 1px 8px; border-radius: 10px; font-size: 0.78rem;
-        border: 1px solid {GRID}; color: {TEXT_2}; margin-right: 4px; }}
+        border: 1px solid {CARD_BORDER}; color: {TEXT_2}; margin-right: 4px; }}
+@media (max-width: 640px) {{
+  [data-testid="stMetric"] {{ padding: 0.55rem 0.7rem; }}
+  [data-testid="stMetricValue"] {{ font-size: 1.25rem; }}
+}}
 </style>
 """
 
@@ -48,7 +63,7 @@ def base_layout(fig: go.Figure, title: str | None = None, height: int = 420, **k
     fig.update_layout(
         template="plotly_dark", paper_bgcolor=PAPER, plot_bgcolor=SURFACE, height=height,
         font=dict(family=FONT, color=TEXT, size=13), title=dict(text=title, x=0, font=dict(size=15)) if title else None,
-        margin=dict(l=56, r=24, t=48 if title else 16, b=48), hoverlabel=dict(bgcolor="#262624", font_color=TEXT),
+        margin=dict(l=56, r=24, t=48 if title else 16, b=48), hoverlabel=dict(bgcolor="#21262D", font_color=TEXT),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0, bgcolor="rgba(0,0,0,0)"), **kw)
     fig.update_xaxes(gridcolor=GRID, zerolinecolor=GRID, linecolor=GRID)
     fig.update_yaxes(gridcolor=GRID, zerolinecolor=GRID, linecolor=GRID)
@@ -95,6 +110,53 @@ def weather_badge(weather: dict | None, where=None) -> None:
     where = where or st
     text, color, high = weather_label(weather)
     where.badge(text, icon=":material/warning:" if high else None, color=color)
+
+
+# ======================================================================================
+# Match context strip (Clima / Estadio · Bajas / QB · Pace / Total implícito)
+# ======================================================================================
+SKILL_POSITIONS = ("QB", "RB", "WR", "TE", "FB")
+
+
+def match_context(sim, weather: dict | None) -> list[tuple[str, str, str]]:
+    """(text, material icon, badge color) for the live context of one simulated game.
+
+    Read-only view of what the simulator already applied: weather dict, players flagged out,
+    starting QB (and any manual QB override) and each team's projected plays / market total."""
+    w_text, w_color, high = weather_label(weather)
+    badges = [(w_text, ":material/warning:" if high else ":material/stadium:", w_color)]
+    if sim is None:
+        return badges
+    players = sim.players
+    parts, flagged = [], False
+    for team in sorted(players["team"].dropna().unique()):
+        p = players[players["team"] == team]
+        out = p[p["is_out"].astype(bool) & p["position"].isin(SKILL_POSITIONS)] if "is_out" in p else p.iloc[0:0]
+        qb = p[p["is_starting_qb"].astype(bool)]["player_name"] if "is_starting_qb" in p else pd.Series(dtype=str)
+        adj = sim.adjustments.get(team, {}) or {}
+        qb_txt = f"QB {qb.iloc[0]}" if len(qb) else "QB ?"
+        if adj.get("starting_qb") or abs(float(adj.get("qb_efficiency", 1.0)) - 1) > 1e-9:
+            qb_txt += " (ajuste)"
+            flagged = True
+        parts.append(f"{team}: {qb_txt} · {len(out)} baja{'s' if len(out) != 1 else ''}")
+        flagged = flagged or len(out) > 0
+    badges.append((" | ".join(parts) or "Sin datos de plantel", ":material/personal_injury:",
+                   "orange" if flagged else "green"))
+    inputs = getattr(sim, "inputs", {}) or {}
+    if inputs:
+        pace = " / ".join(f"{t} {p.pred_plays:.0f}" for t, p in sorted(inputs.items()))
+        totals = [p.market_total for p in inputs.values() if p.market_total is not None and np.isfinite(p.market_total)]
+        total = (f"Total implícito {totals[0]:g}" if totals
+                 else f"Total modelo {sum(p.pred_points for p in inputs.values()):.1f}")
+        badges.append((f"Pace {pace} jugadas · {total}", ":material/speed:", "blue"))
+    return badges
+
+
+def match_context_strip(sim, weather: dict | None) -> None:
+    """Compact badges above the game: wraps onto several lines on a phone."""
+    with st.container(horizontal=True, gap="small", key="match_context"):
+        for text, icon, color in match_context(sim, weather):
+            st.badge(text, icon=icon, color=color)
 
 
 # ======================================================================================
@@ -152,9 +214,10 @@ def screener_cards(top: pd.DataFrame, raw: pd.DataFrame | None = None, on_log=No
         with col.container(border=True, height="stretch"):
             st.caption(r["Partido & Hora"])
             st.markdown(f"**{r['Jugada']}**")
-            st.metric("Edge", f"{r['Edge %']:.1f}%")
-            st.markdown(f"Momio mínimo en Draftea: **{r['Momio Mínimo Aceptable en Draftea']}**  \n"
-                        f"Modelo: {r['Prob. Modelo (Fair)']}  \nCirca: {r['Línea & Momio Circa']}")
+            e, m = st.columns(2)
+            e.metric("Edge %", f"{r['Edge %']:+.1f}%", "+EV" if r["Edge %"] > 0 else "-EV")
+            m.metric("Mínimo Aceptable en Draftea", str(r["Momio Mínimo Aceptable en Draftea"]))
+            st.markdown(f"Modelo: {r['Prob. Modelo (Fair)']}  \nCirca: {r['Línea & Momio Circa']}")
             st.caption(r["Señal Circa"] or "")
             if r.get("Alerta"):
                 st.warning(r["Alerta"])
@@ -324,11 +387,11 @@ def line_shop_styler(price: pd.DataFrame, flags: pd.DataFrame):
             return f"color: {TEXT_2}; font-style: italic;"
         styles = []
         if "best" in flag:
-            styles.append(f"background-color: rgba(12,163,12,0.28); font-weight: 600;")
+            styles.append(f"background-color: rgba(0,212,126,0.22); font-weight: 600;")
         if "off" in flag:
             styles.append(f"outline: 2px solid {BAD}; outline-offset: -2px;")
         if "stale" in flag:
-            styles.append(f"background-color: rgba(201,133,0,0.30);")
+            styles.append(f"background-color: rgba(255,176,32,0.26);")
         return " ".join(styles)
 
     styled = price.style.format(fmt_american).apply(lambda _: flags.map(cell_style), axis=None)
@@ -337,9 +400,9 @@ def line_shop_styler(price: pd.DataFrame, flags: pd.DataFrame):
 
 def flag_legend() -> None:
     st.markdown(
-        f"<span class='pill' style='background:rgba(12,163,12,0.28)'>best price</span>"
+        f"<span class='pill' style='background:rgba(0,212,126,0.22)'>best price</span>"
         f"<span class='pill' style='outline:2px solid {BAD}'>off-market (no-vig ≥ threshold from fair)</span>"
-        f"<span class='pill' style='background:rgba(201,133,0,0.30)'>stale (updated ≥ N min before freshest book)</span>",
+        f"<span class='pill' style='background:rgba(255,176,32,0.26)'>stale (updated ≥ N min before freshest book)</span>",
         unsafe_allow_html=True)
 
 

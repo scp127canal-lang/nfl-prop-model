@@ -369,12 +369,13 @@ def explorer_tab(version: str, settings: state.Settings) -> None:
                        format_func=dict(zip(games["game_id"], games["label"])).get)
     weather = state.game_weather(version, gid)
     wjson = state.weather_json(weather)
-    ui.weather_badge(weather)
     try:
         base_sim = state.cached_simulation(version, gid, "{}", settings.n_trials, settings.seed, depth, wjson)
     except ValueError as exc:
+        ui.match_context_strip(None, weather)
         st.warning(str(exc))
         return
+    ui.match_context_strip(base_sim, weather)
     players = base_sim.players
     pool = players[players["position"].isin(["QB", "RB", "WR", "TE", "FB"])].copy()
     pool["opp"] = (pool["target_share"] + pool["carry_share"] + pool["is_starting_qb"].astype(float)
@@ -429,6 +430,22 @@ def explorer_tab(version: str, settings: state.Settings) -> None:
     over, push = state.bt.p_over(x, main_line)
     m4.metric(f"P(over {main_line:g})", f"{over:.1%}",
               f"{100 * (over - state.bt.p_over(x0, main_line)[0]):+.1f} pp" if overrides else None)
+    # pricing cards: model fair odds, edge vs the devigged market, Draftea floor (same rules as the scanner)
+    p_model = over / (1 - push) if push < 1 else float("nan")
+    p_fair, fair_src = state.main_line_fair_prob(lines, main_line, settings.devig_method, settings.sharp_priority())
+    edge = float(dv.edge_pct(p_model, p_fair)) if np.isfinite(p_fair) else float("nan")
+    floor = float(evc.min_acceptable_american([p_model], evc.ScreenerRules().draftea_min_edge_pct)[0])
+    fair_am = float(dv.decimal_to_american(1 / p_model)) if 0 < p_model < 1 else float("nan")
+    p1, p2, p3 = st.columns(3)
+    p1.metric(f"Fair Odds (over {main_line:g})", ui.fmt_american(fair_am),
+              help="Momio justo del modelo (sin vig), excluyendo push")
+    p2.metric("Edge %", f"{edge:+.1f}%" if np.isfinite(edge) else "—",
+              ("+EV" if edge > 0 else "-EV") if np.isfinite(edge) else None,
+              help="Prob. del modelo (over) menos la prob. sin vig del mercado a la misma línea, en pp. "
+                   + (f"Referencia: {fair_src}." if fair_src else "Sin libros con ambos lados a esta línea."))
+    p3.metric("Mínimo Aceptable en Draftea", ui.fmt_american(floor),
+              help=f"Peor momio que todavía deja ≥ {evc.ScreenerRules().draftea_min_edge_pct:g} pp de edge "
+                   "sobre la prob. del modelo (over)")
 
     name = str(player["player_name"])
     st.plotly_chart(ui.sim_histogram(x, lines, state.STAT_LABELS.get(stat, stat), name, main_line),
@@ -524,11 +541,14 @@ def shopper_tab(version: str, settings: state.Settings) -> None:
         st.info("No quotes for this market.")
         return
     if mk.startswith("player_"):
-        players = sorted({lbl.rsplit(" Over", 1)[0].rsplit(" Under", 1)[0].rsplit(" Yes", 1)[0].rsplit(" No", 1)[0]
-                          for lbl in price.index})
-        pick = st.multiselect("Players", players, key=f"shop_players_{mk}", placeholder="All players")
-        if pick:
-            keep = [lbl for lbl in price.index if any(lbl.startswith(p + " ") for p in pick)]
+        options = [state.ALL_PLAYERS] + state.shop_players(price.index)
+        key = f"shop_player_{eid}_{mk}"          # per game & market: options change with both
+        if st.session_state.get(key) not in options:
+            st.session_state[key] = state.ALL_PLAYERS
+        pick = st.selectbox(f"Jugador ({len(options) - 1} en este mercado)", options, key=key,
+                            help="Escribe para buscar dentro del partido y mercado seleccionados.")
+        if pick != state.ALL_PLAYERS:
+            keep = [lbl for lbl in price.index if state.shop_player_name(str(lbl)) == pick]
             price, flags = price.loc[keep], flags.loc[keep]
     n_off = int(flags.drop(columns="Fair (no-vig)").apply(lambda c: c.str.contains("off")).to_numpy().sum())
     n_stale = int(flags.drop(columns="Fair (no-vig)").apply(lambda c: c.str.contains("stale")).to_numpy().sum())

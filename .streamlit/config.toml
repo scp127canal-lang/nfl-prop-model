@@ -1,9 +1,25 @@
 [theme]
 base = "dark"
-primaryColor = "#3987e5"
-backgroundColor = "#121211"
-secondaryBackgroundColor = "#1a1a19"
-textColor = "#f0efec"
+primaryColor = "#00D47E"              # emerald: +EV, primary actions
+backgroundColor = "#0E1117"
+secondaryBackgroundColor = "#161B22"
+textColor = "#E6EDF3"
+linkColor = "#00D47E"
+borderColor = "#30363D"
+greenColor = "#00D47E"
+orangeColor = "#FFB020"               # amber: alerts / warnings
+yellowColor = "#FFB020"
+redColor = "#FF5C5C"
+blueColor = "#58A6FF"
+grayColor = "#8B949E"
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap"
+baseRadius = "10px"
+metricValueFontSize = "1.5rem"
+metricValueFontWeight = 600
+dataframeHeaderBackgroundColor = "#161B22"
+dataframeBorderColor = "#21262D"
+chartCategoricalColors = ["#58A6FF", "#00D47E", "#FFB020", "#D2A8FF", "#FF7B72", "#39C5CF", "#F778BA", "#8B949E"]
 
 [browser]
 gatherUsageStats = false

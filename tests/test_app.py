@@ -481,3 +481,41 @@ def test_starting_qb_override_widget(slate, no_network):
     at.sidebar.button(key="qb_clear").click().run()
     assert at.session_state["qb_staged"] == {}
     assert no_network == []
+
+
+# ======================================================================================
+# Terminal-style UI: pricing KPI cards, match context strip, Line Shopper player dropdown
+# ======================================================================================
+def test_explorer_pricing_cards_and_context_strip(env, no_network):
+    at = _run_app()
+    at.toggle(key="exp_past").set_value(True).run()
+    at.selectbox(key="exp_game").set_value(env["game_id"]).run()
+    at.selectbox(key="exp_player").set_value(env["wr"]).run()
+    at.selectbox(key=f"exp_stat_{env['wr']}").set_value("receptions").run()
+    assert not at.exception, [e.value for e in at.exception]
+    labels = {m.label for m in at.metric}
+    assert {"Mean", "Median", "Fair Odds (over 2.5)", "Edge %", "Mínimo Aceptable en Draftea"} <= labels
+    edge = next(m for m in at.metric if m.label == "Edge %")
+    assert edge.value.endswith("%") and edge.value != "—"            # pinnacle quotes both sides at 2.5
+    badges = [m.value for m in at.markdown if "-badge[" in m.value]       # st.badge renders as markdown
+    assert any("Pace" in b for b in badges) and any("baja" in b for b in badges)
+    assert no_network == []
+
+
+def test_line_shopper_player_dropdown(env, no_network):
+    at = _run_app()
+    at.toggle(key="shop_started").set_value(True).run()
+    at.selectbox(key="shop_market").set_value("player_receptions").run()
+    assert not at.exception, [e.value for e in at.exception]
+    key = next(s.key for s in at.selectbox if str(s.key).startswith("shop_player_"))
+    box = at.selectbox(key=key)
+    wr = f"{env['home']} WR1"
+    assert box.value == state.ALL_PLAYERS and box.options == [state.ALL_PLAYERS, wr, "Totally Unknown Guy"]
+    selections = lambda: next(m for m in at.metric if m.label == "Selections").value  # noqa: E731
+    assert selections() == "4"
+    box.set_value(wr).run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert selections() == "2"
+    at.selectbox(key=key).set_value(state.ALL_PLAYERS).run()
+    assert selections() == "4"
+    assert no_network == []
