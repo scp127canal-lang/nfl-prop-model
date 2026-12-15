@@ -364,18 +364,18 @@ def explorer_tab(version: str, settings: state.Settings) -> None:
                 "or enable *Include past games*.")
         return
     depth = state.depth_json(state.applied_depth_spec())
-    c1, c2, c3 = st.columns([2, 2, 1.4])
+    c1, c2 = st.columns(2)
     gid = c1.selectbox("Game", games["game_id"], key="exp_game",
                        format_func=dict(zip(games["game_id"], games["label"])).get)
+    game = games.set_index("game_id").loc[gid].to_dict()
     weather = state.game_weather(version, gid)
     wjson = state.weather_json(weather)
     try:
         base_sim = state.cached_simulation(version, gid, "{}", settings.n_trials, settings.seed, depth, wjson)
     except ValueError as exc:
-        ui.match_context_strip(None, weather)
+        ui.match_context_strip(None, weather, game)
         st.warning(str(exc))
         return
-    ui.match_context_strip(base_sim, weather)
     players = base_sim.players
     pool = players[players["position"].isin(["QB", "RB", "WR", "TE", "FB"])].copy()
     pool["opp"] = (pool["target_share"] + pool["carry_share"] + pool["is_starting_qb"].astype(float)
@@ -388,6 +388,8 @@ def explorer_tab(version: str, settings: state.Settings) -> None:
         return f"{r.player_name} ({r.position}, {r.team}){tag}"
     labels = {r.gsis_id: label(r) for r in pool.itertuples()}
     pid = c2.selectbox("Player", pool["gsis_id"], key="exp_player", format_func=labels.get)
+    # context pills right under the selectors (Snap / Usage is appended once overrides are known)
+    strip = ui.match_context_strip(base_sim, weather, game)
     player = pool.set_index("gsis_id").loc[pid].copy()
     player["gsis_id"] = pid
     _team_adjustment_note(base_sim, str(player["team"]), labels)
@@ -396,6 +398,14 @@ def explorer_tab(version: str, settings: state.Settings) -> None:
                if player["position"] == "QB" else "is on the **Inactive / Out** list — remove him there")
         st.info(f"{player['player_name']} {why}, then click **{RERUN_LABEL}**.")
         return
+
+    stats = [s for s in state.STAT_ORDER if s in base_sim.stats[pid]]
+    useful = [s for s in stats if float(np.mean(base_sim.stats[pid][s])) > 0.05] or stats
+    options = state.stat_pill_options(str(player["position"]), useful)
+    with st.container(key="exp_stat_pills"):
+        stat = st.pills("Mercado", options, key=f"exp_stat_{pid}", default=options[0], required=True,
+                        format_func=state.stat_pill_label, label_visibility="collapsed")
+    results = st.container()          # KPIs + chart render here, above the usage sliders that drive them
 
     base_ts, base_cs = float(player["target_share"]), float(player["carry_share"])
     base_snap = float(player["snap_share_ewm5"]) if pd.notna(player["snap_share_ewm5"]) else 0.0
@@ -411,68 +421,70 @@ def explorer_tab(version: str, settings: state.Settings) -> None:
                                                  "new / projected snap share.")
     s4.button("Reset", key=f"reset_{k}", on_click=_reset_sliders,
               args=(k, round(base_ts, 3), round(base_cs, 3), round(base_snap, 3)))
-    overrides = state.usage_overrides(player, ts, cs, ss if base_snap > 0 else base_snap)
+    eff_snap = ss if base_snap > 0 else base_snap
+    overrides = state.usage_overrides(player, ts, cs, eff_snap)
+    ov = overrides.get(pid, {})
+    ui.context_pills([ui.usage_pill(eff_snap, ov.get("target_share", base_ts), ov.get("carry_share", base_cs),
+                                    overridden=bool(overrides))], strip)
 
     sim = state.cached_simulation(version, gid, json.dumps(overrides, sort_keys=True), settings.n_trials,
                                   settings.seed, depth, wjson) if overrides else base_sim
-    stats = [s for s in state.STAT_ORDER if s in sim.stats.get(pid, {})]
-    useful = [s for s in stats if float(np.mean(base_sim.stats[pid][s])) > 0.05] or stats
-    stat = c3.selectbox("Stat", useful, key=f"exp_stat_{pid}", format_func=lambda s: state.STAT_LABELS.get(s, s))
     x, x0 = sim.get(pid, stat), base_sim.get(pid, stat)
-
     lines = state.cached_player_lines(version, gid, pid, stat)
     main_line = (float(lines.loc[~lines["is_alternate"], "line"].median()) if (~lines["is_alternate"]).any()
                  else float(np.floor(np.median(x0))) + 0.5)
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Mean", f"{x.mean():.1f}", f"{x.mean() - x0.mean():+.1f} vs projection" if overrides else None)
-    m2.metric("Median", f"{np.median(x):.1f}")
-    m3.metric("10th–90th pct", f"{np.percentile(x, 10):.0f} – {np.percentile(x, 90):.0f}")
     over, push = state.bt.p_over(x, main_line)
-    m4.metric(f"P(over {main_line:g})", f"{over:.1%}",
-              f"{100 * (over - state.bt.p_over(x0, main_line)[0]):+.1f} pp" if overrides else None)
-    # pricing cards: model fair odds, edge vs the devigged market, Draftea floor (same rules as the scanner)
+    # pricing: model fair odds, edge vs the devigged market, Draftea floor (same rules as the scanner)
     p_model = over / (1 - push) if push < 1 else float("nan")
     p_fair, fair_src = state.main_line_fair_prob(lines, main_line, settings.devig_method, settings.sharp_priority())
     edge = float(dv.edge_pct(p_model, p_fair)) if np.isfinite(p_fair) else float("nan")
-    floor = float(evc.min_acceptable_american([p_model], evc.ScreenerRules().draftea_min_edge_pct)[0])
+    min_edge = evc.ScreenerRules().draftea_min_edge_pct
+    floor = float(evc.min_acceptable_american([p_model], min_edge)[0])
     fair_am = float(dv.decimal_to_american(1 / p_model)) if 0 < p_model < 1 else float("nan")
-    p1, p2, p3 = st.columns(3)
-    p1.metric(f"Fair Odds (over {main_line:g})", ui.fmt_american(fair_am),
-              help="Momio justo del modelo (sin vig), excluyendo push")
-    p2.metric("Edge %", f"{edge:+.1f}%" if np.isfinite(edge) else "—",
-              ("+EV" if edge > 0 else "-EV") if np.isfinite(edge) else None,
-              help="Prob. del modelo (over) menos la prob. sin vig del mercado a la misma línea, en pp. "
-                   + (f"Referencia: {fair_src}." if fair_src else "Sin libros con ambos lados a esta línea."))
-    p3.metric("Mínimo Aceptable en Draftea", ui.fmt_american(floor),
-              help=f"Peor momio que todavía deja ≥ {evc.ScreenerRules().draftea_min_edge_pct:g} pp de edge "
-                   "sobre la prob. del modelo (over)")
-
-    name = str(player["player_name"])
-    st.plotly_chart(ui.sim_histogram(x, lines, state.STAT_LABELS.get(stat, stat), name, main_line),
-                    width="stretch", key="exp_hist")
-    if lines.empty:
-        st.caption("No sportsbook lines cached for this player/stat — showing model fair odds at a custom line.")
-    if bool(player.get("cold_start", False)):
-        st.caption(f"{name} has < {state.gs.COLD_START_GAMES} qualifying games: usage is blended with a positional "
-                   "prior, and the +EV scanner also blends his prop probabilities toward the market line.")
-    custom = st.number_input("Custom line", value=main_line, step=0.5, key=f"exp_line_{pid}_{stat}")
-    probs = state.line_probabilities(x, list(lines["line"]) + [custom])
-    if not lines.empty:
-        probs = probs.merge(lines, on="line", how="left")
-        probs["edge_over_pp"] = 100 * (probs["p_over"] / (1 - probs["p_push"]) - 1 / dv.american_to_decimal(
-            probs["Over"].fillna(-1e9).replace(-1e9, np.nan)))
-    show = probs.rename(columns={"bookmaker_key": "Book", "market_key": "Market", "line": "Line",
-                                 "p_over": "Model P(over)", "p_under": "Model P(under)", "fair_over": "Fair over",
-                                 "fair_under": "Fair under", "Over": "Book over", "Under": "Book under",
-                                 "edge_over_pp": "Over edge (raw pp)"}).drop(columns=["p_push", "is_alternate"],
-                                                                            errors="ignore")
-    st.dataframe(show, hide_index=True, width="stretch", column_config={
-        "Model P(over)": st.column_config.NumberColumn(format="percent"),
-        "Model P(under)": st.column_config.NumberColumn(format="percent"),
-        "Fair over": st.column_config.NumberColumn(format="%+d"), "Fair under": st.column_config.NumberColumn(format="%+d"),
-        "Book over": st.column_config.NumberColumn(format="%+d"), "Book under": st.column_config.NumberColumn(format="%+d"),
-        "Over edge (raw pp)": st.column_config.NumberColumn(format="%.1f", help="vs the book's vigged price; the "
-                                                            "Scanner tab compares against devigged fair odds")})
+    with results:
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("Mean", f"{x.mean():.1f}", f"{x.mean() - x0.mean():+.1f} vs proj." if overrides else None)
+        m2.metric("Median", f"{np.median(x):.1f}")
+        m3.metric("Fair Odds", ui.fmt_american(fair_am), help=f"Momio justo del modelo (sin vig) al over "
+                                                              f"{main_line:g}, excluyendo push")
+        m4.metric("Edge %", f"{edge:+.1f}%" if np.isfinite(edge) else "—",
+                  ("+EV" if edge > 0 else "-EV") if np.isfinite(edge) else None,
+                  help=f"Prob. del modelo (over {main_line:g}) menos la prob. sin vig del mercado a la misma "
+                       "línea, en pp. " + (f"Referencia: {fair_src}." if fair_src
+                                           else "Sin libros con ambos lados a esta línea."))
+        m5.metric("Mínimo Aceptable en Draftea", ui.fmt_american(floor),
+                  help=f"Peor momio al over {main_line:g} que todavía deja ≥ {min_edge:g} pp de edge "
+                       "sobre la prob. del modelo")
+        delta = (f" ({100 * (over - state.bt.p_over(x0, main_line)[0]):+.1f} pp vs proyección)"
+                 if overrides else "")
+        st.caption(f"Línea principal **over {main_line:g}** · P(over) {over:.1%}{delta} · "
+                   f"10th–90th pct {np.percentile(x, 10):.0f}–{np.percentile(x, 90):.0f}")
+        name = str(player["player_name"])
+        st.plotly_chart(ui.sim_histogram(x, lines, state.STAT_LABELS.get(stat, stat), name, main_line),
+                        width="stretch", key="exp_hist")
+        if lines.empty:
+            st.caption("No sportsbook lines cached for this player/stat — showing model fair odds at a custom line.")
+        if bool(player.get("cold_start", False)):
+            st.caption(f"{name} has < {state.gs.COLD_START_GAMES} qualifying games: usage is blended with a positional "
+                       "prior, and the +EV scanner also blends his prop probabilities toward the market line.")
+        custom = st.number_input("Custom line", value=main_line, step=0.5, key=f"exp_line_{pid}_{stat}")
+        probs = state.line_probabilities(x, list(lines["line"]) + [custom])
+        if not lines.empty:
+            probs = probs.merge(lines, on="line", how="left")
+            probs["edge_over_pp"] = 100 * (probs["p_over"] / (1 - probs["p_push"]) - 1 / dv.american_to_decimal(
+                probs["Over"].fillna(-1e9).replace(-1e9, np.nan)))
+        show = probs.rename(columns={"bookmaker_key": "Book", "market_key": "Market", "line": "Line",
+                                     "p_over": "Model P(over)", "p_under": "Model P(under)", "fair_over": "Fair over",
+                                     "fair_under": "Fair under", "Over": "Book over", "Under": "Book under",
+                                     "edge_over_pp": "Over edge (raw pp)"}).drop(columns=["p_push", "is_alternate"],
+                                                                                errors="ignore")
+        st.dataframe(show, hide_index=True, width="stretch", column_config={
+            "Model P(over)": st.column_config.NumberColumn(format="percent"),
+            "Model P(under)": st.column_config.NumberColumn(format="percent"),
+            "Fair over": st.column_config.NumberColumn(format="%+d"), "Fair under": st.column_config.NumberColumn(format="%+d"),
+            "Book over": st.column_config.NumberColumn(format="%+d"), "Book under": st.column_config.NumberColumn(format="%+d"),
+            "Over edge (raw pp)": st.column_config.NumberColumn(format="%.1f", help="vs the book's vigged price; the "
+                                                                "Scanner tab compares against devigged fair odds")})
     if overrides:
         st.caption(f"Overrides applied: `{json.dumps(overrides[pid])}`")
 

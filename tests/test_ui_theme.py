@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from src.app import components as ui
 from src.app import state
@@ -63,20 +64,66 @@ def _team(team, plays, points, total):
                          target_rate=0.9, int_rate=0.02, pass_td_share=0.6, market_total=total)
 
 
-def test_match_context_badges():
+def _sim(adjustments=None, total=47.5):
     players = pd.DataFrame([
         {"team": "KC", "player_name": "P. Mahomes", "position": "QB", "is_starting_qb": True, "is_out": False},
         {"team": "KC", "player_name": "X. Worthy", "position": "WR", "is_starting_qb": False, "is_out": True},
         {"team": "BUF", "player_name": "J. Allen", "position": "QB", "is_starting_qb": True, "is_out": False}])
-    sim = SimpleNamespace(players=players, adjustments={"BUF": {"starting_qb": "x"}},
-                          inputs={"KC": _team("KC", 64.2, 26.1, 47.5), "BUF": _team("BUF", 62.0, 23.4, 47.5)})
-    (w, _, w_color), (inj, _, inj_color), (pace, _, _) = ui.match_context(sim, {"is_dome": True})
+    return SimpleNamespace(players=players, adjustments=adjustments or {},
+                           inputs={"KC": _team("KC", 64.2, 26.1, total), "BUF": _team("BUF", 62.0, 23.4, total)})
+
+
+def test_match_context_pills_in_order():
+    game = {"home_team": "KC", "away_team": "BUF", "spread_line": 2.5, "total_line": 47.5}
+    adj = {"BUF": {"starting_qb": "q2", "changed_players": ["q1", "q2"], "qb_efficiency": 0.9},
+           "KC": {"starting_qb": "q0", "changed_players": [], "qb_efficiency": 1.0}}   # KC: recorded, unchanged
+    (w, _, w_color), (ts, _, _), (inj, _, inj_color) = ui.match_context(_sim(adj),
+                                                                       {"is_dome": True}, game)
     assert "Dome" in w and w_color == "blue"
+    assert ts == "Total 47.5 · KC -2.5 · Pace 62/64"
     assert "BUF: QB J. Allen (ajuste) · 0 bajas" in inj and "KC: QB P. Mahomes · 1 baja" in inj
     assert inj_color == "orange"
-    assert pace == "Pace BUF 62 / KC 64 jugadas · Total implícito 47.5"
-    no_market = SimpleNamespace(players=players, adjustments={},
-                                inputs={"KC": _team("KC", 64, 26.1, None), "BUF": _team("BUF", 62, 23.4, None)})
-    assert ui.match_context(no_market, None)[2][0].endswith("Total modelo 49.5")
     high = ui.match_context(None, {"wind_mph": 22, "temp_f": 40, "precip_prob": 10})
     assert len(high) == 1 and high[0][1] == ":material/warning:" and high[0][2] == "red"
+
+
+def test_total_spread_pill_fallbacks():
+    away_fav = ui.total_spread_pill(_sim(), {"home_team": "KC", "away_team": "BUF", "spread_line": -3.0,
+                                             "total_line": None})
+    assert away_fav[0].startswith("Total 47.5 · BUF -3")                    # total from the sim's market_total
+    model = ui.total_spread_pill(_sim(total=None), {})
+    assert model[0] == "Total modelo 49.5 · KC -2.7 (modelo) · Pace 62/64"
+    assert ui.total_spread_pill(None, {}) is None
+
+
+def test_usage_pill():
+    assert ui.usage_pill(0.78, 0.24, 0.031) == ("Snap 78% · Tgt 24% · Car 3%", ":material/directions_run:", "green")
+    assert ui.usage_pill(0.9, 0.3, 0.0, overridden=True)[0].endswith("(override)")
+
+
+def test_stat_pill_options_by_position():
+    useful = ["pass_yds", "pass_completions", "pass_tds", "reception_yds", "receptions", "rush_yds", "anytime_td"]
+    assert state.stat_pill_options("QB", useful)[:4] == ["pass_yds", "pass_tds", "rush_yds", "anytime_td"]
+    assert state.stat_pill_options("TE", ["reception_yds", "receptions", "targets", "anytime_td"]) == \
+        ["reception_yds", "receptions", "anytime_td", "targets"]
+    assert state.stat_pill_options("RB", ["rush_yds", "anytime_td"]) == ["rush_yds", "anytime_td"]
+    assert [state.stat_pill_label(s) for s in ("pass_yds", "pass_tds", "rush_yds", "reception_yds", "receptions",
+                                                "anytime_td")] == ["Passing Yds", "Pass TDs", "Rushing Yds",
+                                                                   "Receiving Yds", "Receptions", "Anytime TD"]
+
+
+def test_sim_histogram_style():
+    x = np.random.default_rng(0).normal(60, 20, 5000).clip(0)
+    lines = _lines([("pinnacle", "player_reception_yds", 58.5, -110, -110, False)])
+    fig = ui.sim_histogram(x, lines, "Receiving yards", "WR1", 58.5)
+    assert fig.data[0].marker.color == "#00D47E"
+    assert fig.layout.paper_bgcolor == fig.layout.plot_bgcolor == "rgba(0,0,0,0)"
+    band = [sh for sh in fig.layout.shapes if sh.type == "rect"]
+    assert len(band) == 1 and band[0].fillcolor == "rgba(255,255,255,0.06)"
+    assert band[0].x0 == pytest.approx(np.percentile(x, 10)) and band[0].x1 == pytest.approx(np.percentile(x, 90))
+    notes = {a.text.split(" ")[0]: a for a in fig.layout.annotations}
+    assert (notes["Median"].y, notes["Mean"].y, notes["10th–90th"].y) == (1.08, 1.02, 0.95)
+    assert all(notes[k].yref == "paper" for k in ("Median", "Mean", "10th–90th"))
+    assert notes["10th–90th"].x == pytest.approx(np.percentile(x, 90)) and notes["10th–90th"].xanchor == "right"
+    dotted = [sh for sh in fig.layout.shapes if sh.type == "line" and sh.line.dash == "dot"]
+    assert len(dotted) == 2

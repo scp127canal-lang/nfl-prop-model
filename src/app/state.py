@@ -60,6 +60,30 @@ STAT_LABELS = {
 STAT_ORDER = ["pass_yds", "pass_completions", "pass_attempts", "pass_tds", "pass_interceptions", "reception_yds",
               "receptions", "targets", "rush_yds", "rush_attempts", "rush_reception_yds", "anytime_td", "reception_longest",
               "rush_longest", "first_td"]
+# Player Sim market pills: headline markets per position first, then any other simulated stat
+STAT_PILL_LABELS = {"pass_yds": "Passing Yds", "pass_tds": "Pass TDs", "rush_yds": "Rushing Yds",
+                    "reception_yds": "Receiving Yds", "receptions": "Receptions", "anytime_td": "Anytime TD"}
+POSITION_MARKETS = {
+    "QB": ["pass_yds", "pass_tds", "rush_yds", "anytime_td"],
+    "RB": ["rush_yds", "reception_yds", "receptions", "anytime_td"],
+    "FB": ["rush_yds", "reception_yds", "receptions", "anytime_td"],
+    "WR": ["reception_yds", "receptions", "rush_yds", "anytime_td"],
+    "TE": ["reception_yds", "receptions", "anytime_td"],
+}
+
+
+def stat_pill_options(position: str, useful: Sequence[str]) -> list[str]:
+    """Market pills for a player: the position's headline markets the simulator produced (and that
+    are not ~always zero), then every other useful simulated stat in ``STAT_ORDER`` order."""
+    useful = list(useful)
+    head = [s for s in POSITION_MARKETS.get(position, list(STAT_PILL_LABELS)) if s in useful]
+    return head + [s for s in useful if s not in head]
+
+
+def stat_pill_label(stat: str) -> str:
+    return STAT_PILL_LABELS.get(stat) or STAT_LABELS.get(stat, stat)
+
+
 MARKET_GROUP_LABELS = {"main": "Main (ML / spread / total)", "team_totals": "Team totals",
                        "alternates": "Alternate lines", "player_props": "Player props"}
 SHARP_AUTO = "auto"
@@ -896,7 +920,8 @@ def explorer_games(con: duckdb.DuckDBPyConnection, include_past: bool = False,
     """Games that have player features (simulatable), upcoming first."""
     today = (today or pd.Timestamp.now()).normalize()
     df = con.execute("""
-        SELECT s.game_id, s.season, s.week, s.game_date, s.home_team, s.away_team, s.home_score
+        SELECT s.game_id, s.season, s.week, s.game_date, s.home_team, s.away_team, s.home_score,
+               s.spread_line, s.total_line
         FROM schedules s WHERE s.game_id IN (SELECT DISTINCT game_id FROM player_features)
            -- unplayed game whose week isn't built yet: simulatable from each team's last available week
            OR (s.home_score IS NULL

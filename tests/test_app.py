@@ -298,9 +298,9 @@ def test_scanner_shopper_explorer_and_backtest_content(env, no_network):
     # explorer: choose the WR with book lines -> histogram + book line table
     at.selectbox(key="exp_game").set_value(env["game_id"]).run()
     at.selectbox(key="exp_player").set_value(env["wr"]).run()
-    at.selectbox(key=f"exp_stat_{env['wr']}").set_value("receptions").run()
+    at.button_group(key=f"exp_stat_{env['wr']}").set_value("receptions").run()
     assert not at.exception, [e.value for e in at.exception]
-    assert "P(over 2.5)" in [m.label for m in at.metric]
+    assert any("over 2.5" in c.value and "P(over)" in c.value for c in at.caption)
     before = next(m for m in at.metric if m.label == "Mean").value
     k = f"{env['game_id']}_{env['wr']}"
     at.slider(key=f"ts_{k}").set_value(0.45).run()
@@ -491,14 +491,20 @@ def test_explorer_pricing_cards_and_context_strip(env, no_network):
     at.toggle(key="exp_past").set_value(True).run()
     at.selectbox(key="exp_game").set_value(env["game_id"]).run()
     at.selectbox(key="exp_player").set_value(env["wr"]).run()
-    at.selectbox(key=f"exp_stat_{env['wr']}").set_value("receptions").run()
+    at.button_group(key=f"exp_stat_{env['wr']}").set_value("receptions").run()
     assert not at.exception, [e.value for e in at.exception]
-    labels = {m.label for m in at.metric}
-    assert {"Mean", "Median", "Fair Odds (over 2.5)", "Edge %", "Mínimo Aceptable en Draftea"} <= labels
+    names = [m.label for m in at.metric]
+    i = names.index("Mean")
+    assert names[i:i + 5] == ["Mean", "Median", "Fair Odds", "Edge %", "Mínimo Aceptable en Draftea"]
     edge = next(m for m in at.metric if m.label == "Edge %")
     assert edge.value.endswith("%") and edge.value != "—"            # pinnacle quotes both sides at 2.5
+    pills = at.button_group(key=f"exp_stat_{env['wr']}")
+    assert pills.options[0] == "Receiving Yds" and "Receptions" in pills.options
     badges = [m.value for m in at.markdown if "-badge[" in m.value]       # st.badge renders as markdown
-    assert any("Pace" in b for b in badges) and any("baja" in b for b in badges)
+    assert any("Total" in b for b in badges) and any("baja" in b for b in badges)
+    assert any("Snap" in b and "Tgt" in b for b in badges)
+    fig = at.get("plotly_chart")[0].proto.spec
+    assert "#00D47E" in fig and "Median" in fig and "10th" in fig
     assert no_network == []
 
 

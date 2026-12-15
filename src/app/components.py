@@ -43,6 +43,11 @@ CSS = f"""
 .small-note {{ color: {TEXT_2}; font-size: 0.85rem; }}
 .pill {{ display:inline-block; padding: 1px 8px; border-radius: 10px; font-size: 0.78rem;
         border: 1px solid {CARD_BORDER}; color: {TEXT_2}; margin-right: 4px; }}
+/* context pills under the Game / Player selectors */
+.st-key-match_context [data-testid="stMarkdownContainer"] span {{ padding: 0.28rem 0.75rem; border-radius: 999px;
+    border: 1px solid {CARD_BORDER}; font-size: 0.8rem; }}
+/* market pills (Stat) */
+.st-key-exp_stat_pills button {{ border-radius: 999px; }}
 @media (max-width: 640px) {{
   [data-testid="stMetric"] {{ padding: 0.55rem 0.7rem; }}
   [data-testid="stMetricValue"] {{ font-size: 1.25rem; }}
@@ -113,20 +118,51 @@ def weather_badge(weather: dict | None, where=None) -> None:
 
 
 # ======================================================================================
-# Match context strip (Clima / Estadio · Bajas / QB · Pace / Total implícito)
+# Match context pills (Clima / Estadio · Total & Spread · Lesiones / QB · Snap / Usage)
 # ======================================================================================
 SKILL_POSITIONS = ("QB", "RB", "WR", "TE", "FB")
+Pill = tuple[str, str, str]          # (text, material icon, badge color)
 
 
-def match_context(sim, weather: dict | None) -> list[tuple[str, str, str]]:
-    """(text, material icon, badge color) for the live context of one simulated game.
+def _num(v) -> float | None:
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return v if np.isfinite(v) else None
 
-    Read-only view of what the simulator already applied: weather dict, players flagged out,
-    starting QB (and any manual QB override) and each team's projected plays / market total."""
-    w_text, w_color, high = weather_label(weather)
-    badges = [(w_text, ":material/warning:" if high else ":material/stadium:", w_color)]
+
+def total_spread_pill(sim, game: dict | None = None) -> Pill | None:
+    """Market total & spread (schedule lines, home-margin convention) with the model's pace as tooltip
+    material; falls back to the model's projected points when the market lines are missing."""
+    game = game or {}
+    inputs = (getattr(sim, "inputs", {}) or {}) if sim is not None else {}
+    total = _num(game.get("total_line"))
+    if total is None:
+        totals = [_num(p.market_total) for p in inputs.values() if _num(p.market_total) is not None]
+        total = totals[0] if totals else None
+    spread, home, away = _num(game.get("spread_line")), game.get("home_team"), game.get("away_team")
+    parts = []
+    if total is not None:
+        parts.append(f"Total {total:g}")
+    elif inputs:
+        parts.append(f"Total modelo {sum(p.pred_points for p in inputs.values()):.1f}")
+    if spread is not None and home and away:
+        parts.append("Pick'em" if spread == 0 else f"{home if spread > 0 else away} -{abs(spread):g}")
+    elif len(inputs) == 2:
+        (t1, p1), (t2, p2) = sorted(inputs.items(), key=lambda kv: -kv[1].pred_points)
+        parts.append(f"{t1} -{p1.pred_points - p2.pred_points:.1f} (modelo)")
+    if not parts:
+        return None
+    if inputs:
+        parts.append("Pace " + "/".join(f"{p.pred_plays:.0f}" for _, p in sorted(inputs.items())))
+    return " · ".join(parts), ":material/scoreboard:", "blue"
+
+
+def injuries_pill(sim) -> Pill | None:
+    """Starting QB per team (flagged when a manual QB / efficiency override applies) and players out."""
     if sim is None:
-        return badges
+        return None
     players = sim.players
     parts, flagged = [], False
     for team in sorted(players["team"].dropna().unique()):
@@ -135,28 +171,45 @@ def match_context(sim, weather: dict | None) -> list[tuple[str, str, str]]:
         qb = p[p["is_starting_qb"].astype(bool)]["player_name"] if "is_starting_qb" in p else pd.Series(dtype=str)
         adj = sim.adjustments.get(team, {}) or {}
         qb_txt = f"QB {qb.iloc[0]}" if len(qb) else "QB ?"
-        if adj.get("starting_qb") or abs(float(adj.get("qb_efficiency", 1.0)) - 1) > 1e-9:
+        # the simulator always records ``starting_qb``; only a QB change or a backup-QB factor is an adjustment
+        qb_changed = adj.get("starting_qb") in (adj.get("changed_players") or [])
+        if qb_changed or abs(float(adj.get("qb_efficiency", 1.0)) - 1) > 1e-9:
             qb_txt += " (ajuste)"
             flagged = True
         parts.append(f"{team}: {qb_txt} · {len(out)} baja{'s' if len(out) != 1 else ''}")
         flagged = flagged or len(out) > 0
-    badges.append((" | ".join(parts) or "Sin datos de plantel", ":material/personal_injury:",
-                   "orange" if flagged else "green"))
-    inputs = getattr(sim, "inputs", {}) or {}
-    if inputs:
-        pace = " / ".join(f"{t} {p.pred_plays:.0f}" for t, p in sorted(inputs.items()))
-        totals = [p.market_total for p in inputs.values() if p.market_total is not None and np.isfinite(p.market_total)]
-        total = (f"Total implícito {totals[0]:g}" if totals
-                 else f"Total modelo {sum(p.pred_points for p in inputs.values()):.1f}")
-        badges.append((f"Pace {pace} jugadas · {total}", ":material/speed:", "blue"))
-    return badges
+    return (" | ".join(parts) or "Sin datos de plantel", ":material/personal_injury:",
+            "orange" if flagged else "green")
 
 
-def match_context_strip(sim, weather: dict | None) -> None:
-    """Compact badges above the game: wraps onto several lines on a phone."""
-    with st.container(horizontal=True, gap="small", key="match_context"):
-        for text, icon, color in match_context(sim, weather):
-            st.badge(text, icon=icon, color=color)
+def usage_pill(snap: float, target: float, carry: float, overridden: bool = False) -> Pill:
+    """Effective snap / target / carry share fed to the simulator (after any slider override)."""
+    text = f"Snap {snap:.0%} · Tgt {target:.0%} · Car {carry:.0%}" + (" (override)" if overridden else "")
+    return text, ":material/directions_run:", "orange" if overridden else "green"
+
+
+def match_context(sim, weather: dict | None, game: dict | None = None) -> list[Pill]:
+    """Game-level pills, in order: Clima / Estadio, Total & Spread, Lesiones / QB.
+
+    Read-only view of what the simulator already applied (weather dict, players flagged out,
+    starting QB and overrides) plus the schedule's market lines."""
+    w_text, w_color, high = weather_label(weather)
+    pills: list[Pill] = [(w_text, ":material/warning:" if high else ":material/stadium:", w_color)]
+    pills += [p for p in (total_spread_pill(sim, game), injuries_pill(sim)) if p is not None]
+    return pills
+
+
+def context_pills(pills: Sequence[Pill], where=None) -> None:
+    where = where or st
+    for text, icon, color in pills:
+        where.badge(text, icon=icon, color=color)
+
+
+def match_context_strip(sim, weather: dict | None, game: dict | None = None):
+    """Horizontal pill row (wraps on a phone). Returns the row so later pills can be appended."""
+    row = st.container(horizontal=True, gap="small", key="match_context")
+    context_pills(match_context(sim, weather, game), row)
+    return row
 
 
 # ======================================================================================
@@ -333,35 +386,48 @@ PLAYER_SIM_LEGEND = dict(
     margin=dict(l=56, r=24, t=60, b=90))
 
 
+BOOK_COLORS = ["#58A6FF", "#FFB020", "#D2A8FF", "#FF7B72", "#39C5CF", "#F778BA", "#E3B341"]  # never emerald
+BAND_FILL = "rgba(255,255,255,0.06)"
+
+
 def sim_histogram(x: np.ndarray, lines: pd.DataFrame, stat_label: str, player: str,
                   highlight_line: float | None = None) -> go.Figure:
-    """Histogram of simulated outcomes with a vertical line per (book, line)."""
+    """Monte Carlo distribution: emerald bars on a transparent background, a shaded 10th–90th pct band,
+    dotted Median / Mean markers with staggered labels (paper y = 1.08 / 1.02 / 0.95, never overlapping)
+    and one vertical line per (book, line)."""
     x = np.asarray(x, float)
     discrete = np.allclose(x, np.round(x)) and (x.max() - x.min()) <= 60
     fig = go.Figure()
+    p10, p90 = (float(v) for v in np.percentile(x, [10, 90]))
+    fig.add_vrect(x0=p10, x1=p90, fillcolor=BAND_FILL, line_width=0, layer="below")
     if discrete:
         vals, counts = np.unique(x, return_counts=True)
-        fig.add_bar(x=vals, y=counts / len(x), marker=dict(color=SERIES[0], line=dict(color=SURFACE, width=2)),
+        fig.add_bar(x=vals, y=counts / len(x), marker=dict(color=EMERALD, line=dict(width=0)), opacity=0.9,
                     name="Simulated", hovertemplate=f"{stat_label} = %{{x:.0f}}<br>P = %{{y:.1%}}<extra></extra>")
     else:
         lo, hi = np.percentile(x, [0.2, 99.8])
         fig.add_histogram(x=np.clip(x, lo, hi), histnorm="probability", nbinsx=60, name="Simulated",
-                          marker=dict(color=SERIES[0], line=dict(color=SURFACE, width=1)),
+                          marker=dict(color=EMERALD, line=dict(width=0)), opacity=0.9,
                           hovertemplate=f"{stat_label} %{{x}}<br>P = %{{y:.1%}}<extra></extra>")
-    mean = float(x.mean())
-    fig.add_vline(x=mean, line=dict(color=TEXT_2, width=2, dash="dot"),
-                  annotation=dict(text=f"mean {mean:.1f}", font_color=TEXT_2), annotation_position="top")
+    mean, median = float(x.mean()), float(np.median(x))
+    for val, color in ((median, TEXT), (mean, TEXT_2)):
+        fig.add_vline(x=val, line=dict(color=color, width=1.5, dash="dot"))
+    note = dict(xref="x", yref="paper", showarrow=False, bgcolor="rgba(14,17,23,0.85)", borderpad=2)
+    fig.add_annotation(x=median, y=1.08, text=f"Median {median:.1f}", font=dict(size=12, color=TEXT), **note)
+    fig.add_annotation(x=mean, y=1.02, text=f"Mean {mean:.1f}", font=dict(size=12, color=TEXT_2), **note)
+    fig.add_annotation(x=p90, y=0.95, xanchor="right", text=f"10th–90th pct: {p10:.0f}–{p90:.0f}",
+                       font=dict(size=11, color=TEXT_2), **note)
     if lines is not None and not lines.empty:
         books = list(dict.fromkeys(lines["bookmaker_key"]))
+        color = lambda b: BOOK_COLORS[books.index(b) % len(BOOK_COLORS)]  # noqa: E731
         for _, r in lines.iterrows():
-            c = series_color(1 + books.index(r["bookmaker_key"]) % 7)
             dash = "dash" if r["is_alternate"] else "solid"
             width = 3 if highlight_line is not None and float(r["line"]) == float(highlight_line) else 2
-            fig.add_vline(x=float(r["line"]), line=dict(color=c, width=width, dash=dash), opacity=0.9)
+            fig.add_vline(x=float(r["line"]), line=dict(color=color(r["bookmaker_key"]), width=width, dash=dash),
+                          opacity=0.9)
         # legend entries (one per book) via invisible traces so identity is never color alone
-        for i, b in enumerate(books):
-            fig.add_scatter(x=[None], y=[None], mode="lines", name=b,
-                            line=dict(color=series_color(1 + i % 7), width=2))
+        for b in books:
+            fig.add_scatter(x=[None], y=[None], mode="lines", name=b, line=dict(color=color(b), width=2))
         fig.add_scatter(x=[None], y=[None], mode="lines", name="alternate line", line=dict(color=TEXT_2, dash="dash"))
         # hover markers carrying the prices at each line
         agg = lines.groupby("line").apply(lambda g: "<br>".join(
@@ -369,10 +435,12 @@ def sim_histogram(x: np.ndarray, lines: pd.DataFrame, stat_label: str, player: s
             include_groups=False)
         fig.add_scatter(x=agg.index, y=[0] * len(agg), mode="markers", marker=dict(size=12, color="rgba(0,0,0,0)"),
                         hovertext=agg.values, hovertemplate="line %{x}<br>%{hovertext}<extra></extra>", showlegend=False)
-    base_layout(fig, f"{player} — {stat_label}: {len(x):,} simulated games", height=460, bargap=0.05)
+    base_layout(fig, None, height=440, bargap=0.08)
     fig.update_layout(**PLAYER_SIM_LEGEND)
-    fig.update_xaxes(title=stat_label)
-    fig.update_yaxes(title="Probability", tickformat=".0%")
+    fig.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", margin=dict(l=48, r=16, t=56, b=90),
+                      meta=dict(player=player, stat=stat_label, trials=len(x)))
+    fig.update_xaxes(title=stat_label, showgrid=False, zeroline=False, showline=True, linecolor=GRID, ticks="outside")
+    fig.update_yaxes(title="Probability", tickformat=".0%", gridcolor="rgba(255,255,255,0.04)", zeroline=False)
     return fig
 
 
