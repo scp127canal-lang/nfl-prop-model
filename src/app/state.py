@@ -1187,9 +1187,18 @@ def cached_journal_report(version: str, journal_ver: str, devig_method: str) -> 
 
 @st.cache_data(show_spinner=False, ttl=300)
 def cached_snapshot_clv(version: str) -> pd.DataFrame:
-    """Per-selection open/close CLV from ``odds_snapshots`` (one snapshot per Pull Live Odds)."""
-    with connect() as con:
-        return sc.selection_clv(sc.load_snapshots(con))
+    """Per-selection open/close CLV from ``odds_snapshots`` (one snapshot per Pull Live Odds).
+
+    Never raises: a missing DB, a DB without the table (e.g. an older ``deploy_model.duckdb``) or an
+    unreadable/old-schema table all yield an empty frame with the CLV columns."""
+    try:
+        with connect() as con:
+            if not table_exists(con, sc.SNAPSHOT_TABLE):
+                return pd.DataFrame(columns=sc.CLV_COLUMNS)
+            return sc.selection_clv(sc.load_snapshots(con))
+    except (FileNotFoundError, duckdb.Error, KeyError) as exc:
+        logger.warning("odds_snapshots unavailable for CLV: %s", exc)
+        return pd.DataFrame(columns=sc.CLV_COLUMNS)
 
 
 @st.cache_data(show_spinner=False)

@@ -573,7 +573,12 @@ def snapshot_section(version: str) -> None:
     """📸 Line moves & CLV between the odds snapshots recorded on every Pull Live Odds."""
     with st.container(border=True):
         st.markdown("#### 📸 Snapshots de cuotas: movimiento de línea & CLV histórico")
-        clv = state.cached_snapshot_clv(version)
+        loader = getattr(state, "cached_snapshot_clv", None)
+        if loader is None:      # stale src.app.state left in memory by a hot redeploy
+            st.warning("El módulo `state` cargado es anterior a los snapshots de cuotas: reinicia la app "
+                       "(Reboot / Ctrl+C y `streamlit run app.py`).")
+            return
+        clv = loader(version)
         if clv.empty:
             st.info("Aún no hay snapshots. Cada **Pull Live Odds** guarda uno en `odds_snapshots` "
                     "(línea y precio sin vig de Circa + consenso del mercado).")
