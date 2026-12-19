@@ -108,7 +108,7 @@ def team_rows(sim: gs.SimResult, team_actual: pd.DataFrame) -> list[dict[str, An
         out.append({"game_id": sim.game_id, "team": t,
                     "sim_plays": d["plays"].mean(), "act_plays": a["plays"],
                     "sim_pass_attempts": d["pass_attempts"].mean(), "act_pass_attempts": a["pass_attempts"],
-                    "sim_carries": d["carries"].mean(), "act_carries": a["plays"] - a["dropbacks"] + a["scrambles"],
+                    "sim_carries": (d["carries"] - d["kneels"]).mean(), "act_carries": a["plays"] - a["dropbacks"] + a["scrambles"],
                     "sim_points": d["points"].mean(), "act_points": a["points"],
                     "sim_pass_yds": sum(sim.stats[p]["reception_yds"].mean() for p in sim.stats
                                         if sim.players.set_index("gsis_id").at[p, "team"] == t),
@@ -235,6 +235,7 @@ def summarize_market(m: pd.DataFrame) -> pd.DataFrame:
 # Fitting the calibration factors
 # ======================================================================================
 FIT_STATS = ("rush_attempts", "rush_yds", "targets", "receptions", "reception_yds", "pass_attempts", "pass_yds")
+# Superseded by ``audit.fit_calibration`` for the shipped factors; kept for what-if searches.
 # key -> (target (stat, position or None) groups it mainly moves, grid). Fitted one key at a time,
 # in this order (volume before efficiency). ``*_concentration`` is left out on purpose: it centred
 # the per-stat averages only by over-projecting RB1/WR1 and under-projecting RB2/WR3 (check the

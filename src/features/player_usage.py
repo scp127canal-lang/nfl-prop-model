@@ -55,11 +55,13 @@ import argparse
 import logging
 import sys
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
 
 import duckdb
 import numpy as np
 import pandas as pd
+
+from src.config import resolve_adjustments
 
 logger = logging.getLogger(__name__)
 
@@ -747,7 +749,9 @@ def apply_injury_spillover(panel: pd.DataFrame, spans: Sequence[int] = SPANS, to
 # --------------------------------------------------------------------------------------
 # Orchestration
 # --------------------------------------------------------------------------------------
-def compute_player_features(con: duckdb.DuckDBPyConnection, spans: Sequence[int] = SPANS) -> pd.DataFrame:
+def compute_player_features(con: duckdb.DuckDBPyConnection, spans: Sequence[int] = SPANS,
+                            adjustments: Mapping[str, bool] | None = None) -> pd.DataFrame:
+    adj = resolve_adjustments(adjustments)
     stats = compute_player_game_stats(con)
     sched = team_schedule(con)
     state = ewma_state(stats, spans)
@@ -760,7 +764,8 @@ def compute_player_features(con: duckdb.DuckDBPyConnection, spans: Sequence[int]
     panel = panel[panel["position"].isin(SKILL_POSITIONS)].copy()
     panel["position_group"] = panel["position"].map(POSITION_GROUP)
     panel = attach_state(panel, state)
-    panel = apply_qb_long_carry_ewma(panel, spans)
+    if adj["qb_long_carry_ewma"]:
+        panel = apply_qb_long_carry_ewma(panel, spans)
     panel = promote_recent_roster_rows(panel)
     panel = attach_usage_prior(panel, stats)
     panel = attach_injuries(con, panel)

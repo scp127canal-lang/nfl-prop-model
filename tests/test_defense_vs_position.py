@@ -105,8 +105,10 @@ def test_apply_defense_vs_position_reclips_stale_factors():
 def test_simulate_game_uses_dvp_and_prices_rush_reception(dvp_db):
     gid = dvp_db.execute("""SELECT d.game_id FROM defense_vs_position d JOIN player_features f USING (game_id)
                             WHERE d.dvp_games >= 3 ORDER BY d.game_date DESC LIMIT 1""").fetchone()[0]
-    with_dvp = gs.simulate_game(gid, con=dvp_db, n_trials=2000, seed=5)
-    without = gs.simulate_game(gid, con=dvp_db, n_trials=2000, seed=5, defense_adjust=False)
+    with_dvp = gs.simulate_game(gid, con=dvp_db, n_trials=2000, seed=5,
+                                adjustments={"defense_vs_position": True})
+    without = gs.simulate_game(gid, con=dvp_db, n_trials=2000, seed=5,
+                               adjustments={"defense_vs_position": False})
     assert all("dvp" in with_dvp.adjustments[t] for t in with_dvp.teams)
     assert not any("dvp" in a for a in without.adjustments.values())
     pid = next(p for p, s in with_dvp.stats.items() if s["rush_yds"].mean() > 5)

@@ -286,7 +286,7 @@ def test_high_market_total_raises_pass_tds_and_receptions():
     """Same team points; 51.5 vs 41.5 total tilts the mix toward passing (points stay anchored)."""
     def run(total):
         params = {t: _params(t, market_total=total) for t in ("AAA", "BBB")}
-        return gs.simulate(_players(), params, n_trials=N, seed=5)
+        return gs.simulate(_players(), params, n_trials=N, seed=5, adjustments={"pace_multiplier": True})
     hi, lo = run(51.5), run(41.5)
     assert hi.get("AAA_QB", "pass_tds").mean() > lo.get("AAA_QB", "pass_tds").mean() * 1.08
     assert hi.get("AAA_WR1", "receptions").mean() > lo.get("AAA_WR1", "receptions").mean()
@@ -319,8 +319,8 @@ def test_apply_game_script_keeps_totals_and_qb_share():
 def test_rb1_carry_share_follows_simulated_margin():
     """RB1 takes fewer of his team's carries in blowouts than in close games; his mean share is kept."""
     params = {"AAA": _params("AAA"), "BBB": _params("BBB", pred_points=20.0)}
-    on = gs.simulate(_players(), params, n_trials=N, seed=8)
-    off = gs.simulate(_players(), params, n_trials=N, seed=8, game_script=False)
+    on = gs.simulate(_players(), params, n_trials=N, seed=8, adjustments={"game_script": True})
+    off = gs.simulate(_players(), params, n_trials=N, seed=8, adjustments={"game_script": False})
 
     def split(res):
         margin = res.teams["AAA"]["points"] - res.teams["BBB"]["points"]
@@ -368,7 +368,7 @@ def test_volume_follows_inputs(pure_sim):
     assert a["pass_rate"].mean() == pytest.approx(0.58, abs=0.02)
     t = pure_sim.stats["AAA_WR1"]["targets"].mean() / a["targets"].mean()
     assert t == pytest.approx(0.28, abs=0.015)
-    c = pure_sim.stats["AAA_RB1"]["rush_attempts"].mean() / a["carries"].mean()
+    c = pure_sim.stats["AAA_RB1"]["rush_attempts"].mean() / (a["carries"] - a["kneels"]).mean()
     assert c == pytest.approx(0.65, abs=0.02)
 
 
@@ -642,7 +642,8 @@ def test_roster_only_backups_load_without_diluting_starters(depth_con, con):
 def test_depth_mode_without_changes_keeps_det_and_penalizes_missing_ir_starter(depth_con):
     det = gs.simulate_game(_game_of(depth_con, "DET"), con=depth_con, seed=5, n_trials=4000, depth={})
     assert det.adjustments["DET"]["pass_efficiency"] == 1.0 and det.adjustments["DET"]["starting_qb"] == "DET_QB"
-    gb = gs.simulate_game(_game_of(depth_con, "GB"), con=depth_con, seed=5, n_trials=4000, depth={})
+    gb = gs.simulate_game(_game_of(depth_con, "GB"), con=depth_con, seed=5, n_trials=4000, depth={},
+                          adjustments={"missing_starter_penalty": True})
     adj = gb.adjustments["GB"]
     assert adj["missing_starters"] == ["GB WR2"]                          # on IR via the roster snapshot
     assert adj["missing_starter_factor"] < 1.0
@@ -678,8 +679,9 @@ def test_explicit_starting_qb_and_attempt_share(depth_con):
 
 def test_inactive_wr1_redistributes_within_offense_and_penalizes_qb(depth_con):
     gid = _game_of(depth_con, "DET")
-    base = gs.simulate_game(gid, con=depth_con, seed=5, n_trials=4000, depth={})
-    out = gs.simulate_game(gid, con=depth_con, seed=5, n_trials=4000, depth={"inactive": ["DET_WR1"]})
+    kw = dict(con=depth_con, seed=5, n_trials=4000, adjustments={"missing_starter_penalty": True})
+    base = gs.simulate_game(gid, depth={}, **kw)
+    out = gs.simulate_game(gid, depth={"inactive": ["DET_WR1"]}, **kw)
     assert "DET_WR1" not in out.stats
     pl0 = base.players.set_index("gsis_id")
     pl1 = out.players.set_index("gsis_id")

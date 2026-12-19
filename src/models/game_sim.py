@@ -22,9 +22,11 @@
      Receptions ~ Binomial(targets, catch rate), i.e. a thinned NB.
    * Yards per reception ~ Log-Normal, yards per carry ~ shifted Gamma, drawn per event so totals
      **and** longest-play markets come from the same draws.
-   * Pass TDs go to receivers in proportion to each trial's receptions x red-zone factor, and rush
-     TDs to rushers by carries x red-zone factor. QB lines are the sums over his receivers
-     (completions = sum of receptions, pass yards = sum of receiving yards).
+   * Each pass TD is one of the trial's receptions and each rush TD one of its carries (drawn without
+     replacement, weighted by red-zone factor), so nobody scores without touching the ball. QB lines
+     are the sums over his receivers (completions = sum of receptions, pass yards = sum of receiving
+     yards), less what a relief QB throws in the trials where the starter leaves (``qb_relief_prob``).
+   * Kneel-downs (an official carry of about -1 yard) are added to the starting QB by final margin.
 
 Depth-chart mode (``simulate_game(..., depth={...})``, used by the dashboard): the user's
 inactive list, explicit re-activations and starting-QB picks are turned into overrides
@@ -37,6 +39,9 @@ inactive list, explicit re-activations and starting-QB picks are turned into ove
   0.85x yards per attempt, split as ``catch_rate x f^0.4`` and ``ypr x f^0.6``);
 * lowers the team's passing efficiency by ``MISSING_STARTER_PENALTY`` (13.5%) per 0.25 of target
   share of missing WR1 / WR2 / TE1, the same way.
+
+Contextual blocks (weather, game environment, game script, defense vs. position, missing starters) are
+switched by ``config.MODEL_ADJUSTMENTS``; see there which are on by default and the evidence.
 
 Weather (``simulate_game(..., weather={...})``, from ``src.ingestion.weather_client``), both teams:
 
@@ -89,6 +94,7 @@ import numpy as np
 import pandas as pd
 from scipy.special import expit, logit
 
+from src.config import resolve_adjustments
 from src.features import team_ratings as _tr
 
 logger = logging.getLogger(__name__)
@@ -98,7 +104,7 @@ DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "nfl_model.duckdb"
 
 N_TRIALS = 10_000
 MAX_POINTS_DEVIATION = 3.0      # model may move a team total at most this far from the market
-TD_POINT_SHARE = 0.72           # share of offensive points from TDs (incl. PAT); rest from FGs
+TD_POINT_SHARE = 0.735          # share of points from offensive TDs (incl. PAT), 2024-25; rest from FGs
 POINTS_PER_TD = 6.95
 # Gamma shape k (Var = mu + mu^2/k) of player volume given team volume. Method-of-moments on
 # 2021-2025 actual targets/carries vs pre-game share x realized team volume.
@@ -114,7 +120,8 @@ COLD_START_GAMES = 3            # < this many games with >20% snaps -> blend usa
 PRIOR = {  # position priors for shrinkage: (value, pseudo-count)
     "catch_rate": {"WR": (0.63, 30), "TE": (0.70, 30), "RB": (0.78, 30), "FB": (0.78, 30), "QB": (0.5, 30)},
     "ypr": {"WR": (12.5, 20), "TE": (10.5, 20), "RB": (7.5, 20), "FB": (7.0, 20), "QB": (8.0, 20)},
-    "ypc": {"RB": (4.3, 40), "FB": (3.5, 40), "QB": (5.0, 40), "WR": (6.5, 40), "TE": (4.0, 40)},
+    "ypc": {"RB": (4.3, 40), "FB": (3.5, 40), "QB": (5.7, 40),   # QB: kneel-downs excluded
+            "WR": (6.5, 40), "TE": (4.0, 40)},
     "int_rate": (0.0225, 200),
 }
 OTHER_PARAMS = {"catch_rate": 0.65, "ypr": 10.0}
@@ -160,20 +167,39 @@ GAME_SCRIPT_TRAIL_MARGIN = 10.0
 GAME_SCRIPT_RB1_LEAD = 0.93
 GAME_SCRIPT_RB1_TRAIL = 0.93
 GAME_SCRIPT_MIN_RB1_SHARE = 0.30
-# Volume / efficiency calibration: multipliers on the sim's *inputs* (never on its outputs), so team
-# plays, carries, targets and points are unchanged, the QB's lines stay the sums over his receivers
-# and TDs stay tied to points. Fitted by ``scripts/diagnose_prop_bias.py fit --train 2024 2025
-# --test 2026 --sample 150`` (coordinate grid search on PIT bias vs realized stats, depth mode), after
-# the real fix of the Under bias (``player_usage.apply_absence_rule``: ~20% of team volume had been
-# going to players who did not play). Out of sample (2026 weeks 1-13, 193 games) every prop stat's
-# PIT bias is within +-3.5 pp (raw sim before both fixes: -7..+13 pp).
+# Kneel-downs count as official carries (props are graded on them) but not as offensive plays here:
+# starting QBs average 0.64 per game, ~17% of their carries. 2021-25 means per final result; counts are
+# close to Poisson. Leaving them out used to be hidden in a x1.4 factor on the QB's carry share, which
+# added +6 yard runs instead of -1 yard ones (worst for running QBs) and took carries from the RBs.
+KNEELS_WIN = 1.07
+KNEELS_TIE = 0.60
+KNEELS_LOSS = 0.20
+KNEEL_EXTRA_YARD_PROB = 0.10    # each kneel loses 1 yard, sometimes 2 (mean -1.1)
+KNEELS_PER_START = 0.64         # to take kneels out of a QB's official yards per carry
+KNEEL_YARDS_PER_START = -0.71
+# Starting QBs throw every pass in ~83% of games; in the rest (injury, blowout) a relief QB comes in and
+# the starter's share of the attempts is ~Beta with mean 0.77 (2021-25).
+RELIEF_SHARE_BETA = (1.49, 0.45)
+# Scrambles per non-sacked dropback = league rate + slope x (QB's pre-game carry share - average one):
+# 2.5% for pocket QBs to 8.8% for runners (2021-25). Each scramble is one pass attempt less.
+SCRAMBLE_SHARE_SLOPE = 0.29
+MEAN_QB_CARRY_SHARE = 0.117
+# Volume / efficiency calibration: multipliers on the sim's *inputs* (never on its outputs), so the QB's
+# lines stay the sums over his receivers and TDs stay tied to points. Fitted on 2024-2025 only by
+# ``scripts/diagnose_nfl_audit.py fit`` (walk-forward) and checked on 2026 weeks 1-13. Volume and
+# efficiency need at most 4%: the old x1.4 on QB carries and x0.94 on QB attempts stood in for
+# kneel-downs, diluted QB shares and relief QBs, which are now simulated.
 CALIBRATION_KEYS = ("plays", "pass_rate", "catch_rate", "ypr", "ypc", "target_concentration", "carry_concentration",
-                    "qb_carry_share", "qb_attempt_share")
+                    "qb_carry_share", "qb_attempt_share", "td_rush_qb", "td_rec_te", "td_rec_rb")
 STAT_CALIBRATION_FACTORS: dict[str, float] = {
-    "qb_carry_share": 1.4,      # QB rush attempts were 1.38x the sim (scrambles; QB share is diluted by the cap)
-    "qb_attempt_share": 0.94,   # starting QB threw 0.94x the team's attempts (relief QBs, blowouts, injuries)
-    "ypc": 1.03,
-    "ypr": 1.03,
+    "qb_attempt_share": 0.96,   # measured: starters threw 96% of their team's attempts (relief QBs)
+    "plays": 0.99,              # the game model trains since 2018, when teams ran more plays
+    "qb_carry_share": 0.99,
+    "ypc": 0.99,
+    "ypr": 1.01,
+    "td_rush_qb": 1.73,         # a QB carry is far likelier to be a TD than a RB's (sneaks, designed runs)
+    "td_rec_te": 0.83,          # TDs per reception vs WR, beyond the red-zone factor
+    "td_rec_rb": 0.48,
 }
 
 # Odds API market key -> SimResult stat name
@@ -518,7 +544,8 @@ class TeamParams:
     int_rate: float
     pass_td_share: float
     sd_points: float | None = None   # target outcome SD of team points; None -> Poisson scoring
-    qb_attempt_share: float = 1.0    # share of the team's passing credited to the starting QB
+    qb_attempt_share: float = 1.0    # share of the team's passing credited to the starting QB (every trial)
+    qb_relief_prob: float = 0.0      # chance that he leaves and a relief QB throws part of the passes
     market_total: float | None = None  # game's market total; drives ``pace_multiplier``
 
 
@@ -557,11 +584,15 @@ def load_players(con: duckdb.DuckDBPyConnection, game_id: str, calibration: Mapp
     eff = con.execute(f"""
         SELECT gsis_id, SUM(targets) AS tgt, SUM(receptions) AS rec, SUM(receiving_yards) AS rec_yds,
                SUM(carries) AS car, SUM(rushing_yards) AS rush_yds, SUM(attempts) AS att,
-               SUM(passing_interceptions) AS ints
+               SUM(passing_interceptions) AS ints, COUNT(*) FILTER (WHERE attempts >= 10) AS qb_starts
         FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY gsis_id ORDER BY game_date DESC) AS rn
               FROM player_weekly WHERE gsis_id IN ({','.join('?' * len(ids))}) AND game_date < ?)
         WHERE rn <= {EFFICIENCY_LOOKBACK_GAMES} GROUP BY 1""", ids + [gdate]).df()
-    df = pf.merge(eff, on="gsis_id", how="left").fillna({c: 0.0 for c in ["tgt", "rec", "rec_yds", "car", "rush_yds", "att", "ints"]})
+    df = pf.merge(eff, on="gsis_id", how="left").fillna(
+        {c: 0.0 for c in ["tgt", "rec", "rec_yds", "car", "rush_yds", "att", "ints", "qb_starts"]})
+    starts = df["qb_starts"].where(df["position"] == "QB", 0.0)     # official QB rushing includes kneels
+    df["car"] = (df["car"] - KNEELS_PER_START * starts).clip(lower=0.0)
+    df["rush_yds"] = df["rush_yds"] - KNEEL_YARDS_PER_START * starts
 
     def shrink(num, den, key):
         out = []
@@ -604,9 +635,15 @@ def load_players(con: duckdb.DuckDBPyConnection, game_id: str, calibration: Mapp
                               ("carry_share", MAX_TEAM_CARRY_SHARE, "carry_concentration")):
             m = df["team"] == team
             tot = df.loc[m, col].sum()
-            if tot > cap:
-                df.loc[m, col] *= cap / tot
             nq = m & (df["position"] != "QB")
+            if tot > cap:
+                # The excess comes from RB / WR committees measured in different weeks; the QB's long-run
+                # carry share is unbiased, so the others absorb all of it.
+                qb_tot, rest = tot - df.loc[nq, col].sum(), df.loc[nq, col].sum()
+                if col == "carry_share" and rest > 0 and qb_tot < cap:
+                    df.loc[nq, col] *= (cap - qb_tot) / rest
+                else:
+                    df.loc[m, col] *= cap / tot
             if col == "carry_share" and float(cal.get("qb_carry_share", 1.0)) != 1.0:
                 # QB rushing share x f; non-QBs give / take the difference (team total unchanged)
                 team_tot = df.loc[m, col].sum()
@@ -618,7 +655,8 @@ def load_players(con: duckdb.DuckDBPyConnection, game_id: str, calibration: Mapp
             gamma = float(cal.get(key, 1.0))
             if gamma != 1.0 and df.loc[nq, col].sum() > 0:
                 df.loc[nq, col] = concentrate_shares(df.loc[nq, col].to_numpy(float), gamma, df.loc[nq, col].sum())
-    return df.drop(columns=["tgt", "rec", "rec_yds", "car", "rush_yds", "att", "ints"]).reset_index(drop=True)
+    return df.drop(columns=["tgt", "rec", "rec_yds", "car", "rush_yds", "att", "ints", "qb_starts"]
+                   ).reset_index(drop=True)
 
 
 def _qb_order(qbs: pd.DataFrame) -> pd.DataFrame:
@@ -751,7 +789,7 @@ def _set_starting_qb(df: pd.DataFrame, team: str, qb: str, fixed: dict[tuple[str
 
 
 def apply_usage_overrides(players: pd.DataFrame, overrides: Mapping[str, Mapping[str, Any]] | None,
-                          teams: Sequence[str], depth_adjust: bool = False
+                          teams: Sequence[str], depth_adjust: bool = False, missing_starter_penalty: bool = True
                           ) -> tuple[pd.DataFrame, dict[str, dict[str, Any]]]:
     """Apply per-player (keyed by gsis_id) and per-team (keyed by team abbr) overrides.
 
@@ -881,7 +919,8 @@ def apply_usage_overrides(players: pd.DataFrame, overrides: Mapping[str, Mapping
         f_miss, missing = 1.0, []
         if depth_adjust:
             share, missing = missing_starter_share(df, team)
-            f_miss = max(1.0 - MISSING_STARTER_PENALTY * share / MISSING_STARTER_UNIT, MIN_PASS_EFFICIENCY)
+            if missing_starter_penalty:
+                f_miss = max(1.0 - MISSING_STARTER_PENALTY * share / MISSING_STARTER_UNIT, MIN_PASS_EFFICIENCY)
         factor = max(f_qb * f_miss, MIN_PASS_EFFICIENCY)
         _pass_efficiency(df, team, factor, explicit_eff)
         adjustments[team].update({"qb_efficiency": f_qb, "missing_starter_factor": f_miss,
@@ -1066,6 +1105,29 @@ def _allocate(rng: np.random.Generator, n: np.ndarray, weights: np.ndarray) -> n
     return rng.multinomial(n, p)
 
 
+def _allocate_tds(rng: np.random.Generator, n: np.ndarray, events: np.ndarray, factor: np.ndarray) -> np.ndarray:
+    """Assign each trial's ``n`` TDs to distinct events (receptions or carries, trials x players) with
+    weight ``factor`` per player, so ``result <= events`` always. TDs beyond the trial's events are dropped."""
+    left = np.array(events, dtype=float)
+    out = np.zeros(events.shape, dtype=np.int64)
+    rows = np.arange(len(left))
+    for k in range(int(n.max()) if n.size else 0):
+        cum = np.cumsum(left * factor, axis=1)
+        u = rng.random(len(left)) * cum[:, -1]
+        idx = (cum > u[:, None]).argmax(axis=1)
+        live = (n > k) & (cum[:, -1] > 0)
+        out[rows[live], idx[live]] += 1
+        left[rows[live], idx[live]] -= 1
+    return out
+
+
+def simulate_kneels(rng: np.random.Generator, margin: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(kneel-downs, their yards) of the starting QB per trial given his team's final margin."""
+    margin = np.asarray(margin, float)
+    k = rng.poisson(np.where(margin > 0, KNEELS_WIN, np.where(margin < 0, KNEELS_LOSS, KNEELS_TIE)))
+    return k, -(k + rng.binomial(k, KNEEL_EXTRA_YARD_PROB)).astype(float)
+
+
 @dataclass
 class SimResult:
     game_id: str
@@ -1242,9 +1304,11 @@ def apply_game_script(weights: np.ndarray, rb1: int | None, mult: np.ndarray, fi
 
 def simulate(players: pd.DataFrame, team_params: Mapping[str, TeamParams], n_trials: int = N_TRIALS,
              seed: int | None = None, game_id: str = "", allocation: str = "constrained",
-             td_alpha: float = TD_DISPERSION_ALPHA, game_script: bool = True) -> SimResult:
+             td_alpha: float = TD_DISPERSION_ALPHA, adjustments: Mapping[str, bool] | None = None) -> SimResult:
     """Pure vectorized simulator (no DB access). ``td_alpha``: see :func:`simulate_points`;
-    ``game_script``: couple RB1's carry share to the simulated margin (:func:`game_script_multiplier`)."""
+    ``adjustments``: overrides of ``config.MODEL_ADJUSTMENTS``; ``game_script`` (RB1's carry share follows
+    the simulated margin, :func:`game_script_multiplier`) and ``pace_multiplier`` are used here."""
+    adj = resolve_adjustments(adjustments)
     if allocation not in ("constrained", "independent_nb"):
         raise ValueError("allocation must be 'constrained' or 'independent_nb'")
     rng = np.random.default_rng(seed)
@@ -1261,7 +1325,7 @@ def simulate(players: pd.DataFrame, team_params: Mapping[str, TeamParams], n_tri
     for t, p in team_params.items():
         o = teams[1 - teams.index(t)]
         margin_resid = (pts[t] - pts[o]) - (p.pred_points - team_params[o].pred_points)
-        pace = pace_multiplier(p.market_total)
+        pace = pace_multiplier(p.market_total) if adj["pace_multiplier"] else 1.0
         base_pass_rate = float(np.clip(p.pred_pass_rate * (1 + PACE_VOLUME_FRACTION * (pace - 1)), 0.05, 0.95))
         pass_td_share = float(np.clip(p.pass_td_share * pace, 0.05, 0.95))
         plays = np.clip(np.rint(p.pred_plays + p.beta_plays * margin_resid + rng.normal(0, p.sd_plays, T)), 30, 100).astype(int)
@@ -1286,7 +1350,7 @@ def simulate(players: pd.DataFrame, team_params: Mapping[str, TeamParams], n_tri
         kt = np.array([NB_K_TARGETS.get(x, 15.0) for x in positions])
         kc = np.array([NB_K_CARRIES.get(x, 8.0) for x in positions])
         c_weights = np.broadcast_to(c_shares, (T, P + 1))
-        rb1 = rb1_index(positions[:P], cshare) if game_script else None
+        rb1 = rb1_index(positions[:P], cshare) if adj["game_script"] else None
         if rb1 is not None:
             qbs = [j for j in range(P) if positions[j] == "QB"]
             c_weights = apply_game_script(c_weights, rb1, game_script_multiplier(pts[t] - pts[o]), fixed=qbs)
@@ -1319,19 +1383,25 @@ def simulate(players: pd.DataFrame, team_params: Mapping[str, TeamParams], n_tri
             rush_yds[:, j], rush_long[:, j] = _per_event(
                 rng, carries[:, j], lambda s, a=shape, sc=scale: rng.gamma(a, sc, s) - RUSH_SHIFT)
 
-        # Touchdowns: team TDs -> pass/rush -> players by this trial's opportunities x RZ factor.
-        pass_tds_team = rng.binomial(tds[t], pass_td_share)
+        # Touchdowns: team TDs -> pass/rush -> one of this trial's receptions / carries, by RZ factor.
+        td_rush_f = roster["td_rush_factor"].to_numpy(float) if "td_rush_factor" in roster else np.ones(P)
+        td_rec_f = roster["td_rec_factor"].to_numpy(float) if "td_rec_factor" in roster else np.ones(P)
+        pass_tds_team = np.minimum(rng.binomial(tds[t], pass_td_share), receptions.sum(axis=1))
         rush_tds_team = tds[t] - pass_tds_team
         rz_t = roster["rz_targets_ewm5"].fillna(0).to_numpy(float)
         rz_c = roster["rz_carries_ewm5"].fillna(0).to_numpy(float)
-        rz_t_factor = np.append(_rz_factor(rz_t, tshare), 1.0)
-        rz_c_factor = np.append(_rz_factor(rz_c, cshare), 1.0)
-        rec_tds = _allocate(rng, pass_tds_team, (receptions + 0.05) * rz_t_factor)
-        rush_tds = _allocate(rng, rush_tds_team, (carries + 0.05) * rz_c_factor)
+        rz_t_factor = np.append(_rz_factor(rz_t, tshare) * td_rec_f, 1.0)
+        rz_c_factor = np.append(_rz_factor(rz_c, cshare) * td_rush_f, 1.0)
+        rec_tds = _allocate_tds(rng, pass_tds_team, receptions, rz_t_factor)
+        rush_tds = _allocate_tds(rng, rush_tds_team, carries, rz_c_factor)
 
         qb_idx = roster.index[roster["is_starting_qb"]].tolist() if "is_starting_qb" in roster else []
-        untargeted = rng.binomial(attempts, 1 - p.target_rate)
+        # Throwaways are the attempts that were not targets, so the QB's attempts are the team's.
+        untargeted = attempts - team_targets if allocation == "constrained" else rng.binomial(attempts, 1 - p.target_rate)
         qb_attempts = targets.sum(axis=1) + untargeted
+        kneels, kneel_yds = np.zeros(T, dtype=np.int64), np.zeros(T)
+        if qb_idx:
+            kneels, kneel_yds = simulate_kneels(rng, pts[t] - pts[o])
         qb_int_rate = float(roster.loc[qb_idx[0], "int_rate"]) if qb_idx else p.int_rate
         for j in range(P):
             pid = roster.at[j, "gsis_id"]
@@ -1340,6 +1410,10 @@ def simulate(players: pd.DataFrame, team_params: Mapping[str, TeamParams], n_tri
                  "rush_longest": rush_long[:, j], "rec_tds": rec_tds[:, j], "rush_tds": rush_tds[:, j],
                  "anytime_td": rec_tds[:, j] + rush_tds[:, j], "rush_reception_yds": rush_yds[:, j] + rec_yds[:, j]}
             if j in qb_idx:
+                s["rush_attempts"] = carries[:, j] + kneels
+                s["rush_yds"] = rush_yds[:, j] + kneel_yds
+                s["rush_longest"] = np.where((carries[:, j] == 0) & (kneels > 0), -1.0, rush_long[:, j])
+                s["rush_reception_yds"] = s["rush_yds"] + rec_yds[:, j]
                 completions = receptions.sum(axis=1)
                 incompletions = qb_attempts - completions
                 # INTs come out of incompletions; per-trial rate keeps E[INT] = int_rate x attempts.
@@ -1347,14 +1421,18 @@ def simulate(players: pd.DataFrame, team_params: Mapping[str, TeamParams], n_tri
                 q = {"pass_attempts": qb_attempts, "pass_completions": completions,
                      "pass_yds": rec_yds.sum(axis=1), "pass_tds": pass_tds_team,
                      "pass_interceptions": rng.binomial(incompletions, p_int)}
-                share = float(np.clip(p.qb_attempt_share, 0.0, 1.0))
-                if share < 1.0:     # another QB takes the rest: thin his counts, yards per completion kept
-                    comp = rng.binomial(completions, share)
+                share = np.full(T, float(np.clip(p.qb_attempt_share, 0.0, 1.0)))
+                if p.qb_relief_prob > 0:
+                    share *= np.where(rng.random(T) < p.qb_relief_prob, rng.beta(*RELIEF_SHARE_BETA, T), 1.0)
+                if (share < 1.0).any():   # another QB throws the rest: yards per completion kept, TDs and INTs
+                    comp = rng.binomial(completions, share)       # are some of *his* completions / misses
+                    miss = rng.binomial(incompletions, share)
                     ypc_trial = np.where(completions > 0, q["pass_yds"] / np.maximum(completions, 1), 0.0)
-                    q = {"pass_attempts": comp + rng.binomial(qb_attempts - completions, share),
+                    ints = q["pass_interceptions"]
+                    q = {"pass_attempts": comp + miss,
                          "pass_completions": comp, "pass_yds": np.rint(comp * ypc_trial),
-                         "pass_tds": rng.binomial(pass_tds_team, share),
-                         "pass_interceptions": rng.binomial(q["pass_interceptions"], share)}
+                         "pass_tds": rng.hypergeometric(pass_tds_team, completions - pass_tds_team, comp),
+                         "pass_interceptions": rng.hypergeometric(ints, incompletions - ints, miss)}
                 s.update(q)
             stats[pid] = s
             td_counts.append(s["anytime_td"])
@@ -1363,7 +1441,7 @@ def simulate(players: pd.DataFrame, team_params: Mapping[str, TeamParams], n_tri
         td_owner.append(None)
         team_out[t] = {"points": pts[t], "tds": tds[t], "fgs": fgs[t], "plays": plays, "pass_rate": pass_rate,
                        "dropbacks": dropbacks, "sacks": sacks, "scrambles": scrambles, "pass_attempts": attempts,
-                       "carries": team_carries, "targets": targets.sum(axis=1),
+                       "carries": team_carries + kneels, "kneels": kneels, "targets": targets.sum(axis=1),
                        "pace_multiplier": np.full(T, pace)}
 
     # First TD scorer: uniform over this trial's offensive TDs.
@@ -1452,8 +1530,10 @@ def apply_calibration(players: pd.DataFrame, params: Mapping[str, TeamParams],
     """Scale the simulator's inputs by ``factors`` (keys in :data:`CALIBRATION_KEYS`; missing = 1).
 
     ``*_concentration`` and ``qb_carry_share`` are used by :func:`load_players` and ignored here.
-    ``qb_attempt_share`` thins the starting QB's passing line (the rest of the team's passing goes
-    to relief QBs: blowouts, injuries), like the depth-chart split.
+    ``qb_attempt_share`` is the starting QB's *mean* share of the team's passing: it sets how often a
+    relief QB comes in (``qb_relief_prob``), leaving his line whole in the other trials.
+    ``td_rush_qb`` (vs RB), ``td_rec_te`` and ``td_rec_rb`` (vs WR) weight who gets the team's TDs per
+    carry / reception; they never change how many there are.
     ``plays`` and ``pass_rate`` scale every team's predicted plays / pass rate (in place on
     ``params``); ``catch_rate``, ``ypr`` and ``ypc`` scale each player's efficiency (returns a copy
     of ``players``). Unknown keys raise."""
@@ -1463,13 +1543,27 @@ def apply_calibration(players: pd.DataFrame, params: Mapping[str, TeamParams],
         raise ValueError(f"unknown calibration keys {sorted(bad)}; allowed {CALIBRATION_KEYS}")
     for p in params.values():
         p.pred_plays *= f.get("plays", 1.0)
-        p.qb_attempt_share = float(np.clip(p.qb_attempt_share * f.get("qb_attempt_share", 1.0), 0.0, 1.0))
+        a, b = RELIEF_SHARE_BETA
+        p.qb_relief_prob = float(np.clip((1.0 - f.get("qb_attempt_share", 1.0)) * (a + b) / b, 0.0, 1.0))
         p.pred_pass_rate = float(np.clip(p.pred_pass_rate * f.get("pass_rate", 1.0), 0.05, 0.95))
     out = players.copy()
     out["catch_rate"] = np.clip(out["catch_rate"] * f.get("catch_rate", 1.0), 0.05, 0.97)
     out["ypr"] = out["ypr"] * f.get("ypr", 1.0)
     out["ypc"] = out["ypc"] * f.get("ypc", 1.0)
+    out["td_rush_factor"] = np.where(out["position"] == "QB", f.get("td_rush_qb", 1.0), 1.0)
+    out["td_rec_factor"] = out["position"].map({"TE": f.get("td_rec_te", 1.0), "RB": f.get("td_rec_rb", 1.0),
+                                                "FB": f.get("td_rec_rb", 1.0)}).fillna(1.0).astype(float)
     return out
+
+
+def apply_qb_scrambles(players: pd.DataFrame, params: Mapping[str, TeamParams]) -> None:
+    """Scale each team's scramble rate to its starting QB's rushing usage (in place on ``params``)."""
+    qb = players[players["is_starting_qb"].astype(bool) & players["active"].astype(bool)]
+    for team, share in zip(qb["team"], qb["carry_share"]):
+        if team in params:
+            p = params[team]
+            p.scramble_rate = float(np.clip(
+                p.scramble_rate + SCRAMBLE_SHARE_SLOPE * (float(share) - MEAN_QB_CARRY_SHARE), 0.01, 0.15))
 
 
 def simulate_game(game_id: str, usage_overrides: Mapping[str, Mapping[str, Any]] | None = None, *,
@@ -1477,9 +1571,9 @@ def simulate_game(game_id: str, usage_overrides: Mapping[str, Mapping[str, Any]]
                   db_path: Path = DEFAULT_DB_PATH, model: GameModel | None = None, kind: str = "ridge",
                   spread: float | None = None, total: float | None = None,
                   allocation: str = "constrained", depth: Mapping[str, Any] | None = None,
-                  weather: Mapping[str, Any] | None = None, defense_adjust: bool = True,
-                  td_alpha: float = TD_DISPERSION_ALPHA,
-                  calibration: Mapping[str, float] | None = None, game_script: bool = True) -> SimResult:
+                  weather: Mapping[str, Any] | None = None, td_alpha: float = TD_DISPERSION_ALPHA,
+                  calibration: Mapping[str, float] | None = None,
+                  adjustments: Mapping[str, bool] | None = None) -> SimResult:
     """Simulate ``game_id`` ``n_trials`` times and return full per-player stat arrays.
 
     ``usage_overrides`` example::
@@ -1495,16 +1589,19 @@ def simulate_game(game_id: str, usage_overrides: Mapping[str, Mapping[str, Any]]
     ``weather``: dict from ``weather_client.get_game_weather`` (see :func:`weather_factors`),
     applied after the team-level overrides.
 
-    ``defense_adjust``: apply the opposing defense's DvP factors (``defense_vs_position``) before
-    any override, so explicit user efficiency overrides still win.
+    ``adjustments``: per-call overrides of ``config.MODEL_ADJUSTMENTS``, e.g.
+    ``{"defense_vs_position": False}``. DvP factors are applied before any override, so explicit
+    user efficiency overrides still win. ``qb_long_carry_ewma`` acts when ``player_features`` is
+    built, so it has no effect here.
     """
+    adj = resolve_adjustments(adjustments)
     own = con is None
     con = con or duckdb.connect(str(db_path), read_only=True)
     try:
         params, _ = game_inputs(con, game_id, model=model, kind=kind, spread=spread, total=total)
         cal = STAT_CALIBRATION_FACTORS if calibration is None else calibration
         players = load_players(con, game_id, cal)
-        dvp = defense_factors(con, game_id) if defense_adjust else {}
+        dvp = defense_factors(con, game_id) if adj["defense_vs_position"] else {}
     finally:
         if own:
             con.close()
@@ -1514,7 +1611,8 @@ def simulate_game(game_id: str, usage_overrides: Mapping[str, Mapping[str, Any]]
         overrides = depth_overrides(players, **dict(depth))
     for key, ov in (usage_overrides or {}).items():
         overrides[key] = {**overrides.get(key, {}), **ov}
-    players, team_over = apply_usage_overrides(players, overrides, list(params), depth_adjust=depth is not None)
+    players, team_over = apply_usage_overrides(players, overrides, list(params), depth_adjust=depth is not None,
+                                               missing_starter_penalty=adj["missing_starter_penalty"])
     adjustments = {t: ov.pop("_adjustments") for t, ov in team_over.items() if "_adjustments" in ov}
     for team, ov in team_over.items():
         p = params[team]
@@ -1526,6 +1624,7 @@ def simulate_game(game_id: str, usage_overrides: Mapping[str, Mapping[str, Any]]
             p.pred_plays = float(ov["plays"])
         if "pass_rate" in ov:
             p.pred_pass_rate = float(ov["pass_rate"])
+    weather = weather if adj["weather"] else None
     players, wf = apply_weather(players, params, weather)
     if weather:
         for team in params:
@@ -1533,8 +1632,9 @@ def simulate_game(game_id: str, usage_overrides: Mapping[str, Mapping[str, Any]]
     for team, eff in dvp_applied.items():
         adjustments.setdefault(team, {})["dvp"] = eff
     players = apply_calibration(players, params, cal)
+    apply_qb_scrambles(players, params)
     res = simulate(players, params, n_trials=n_trials, seed=seed, game_id=game_id, allocation=allocation,
-                   td_alpha=td_alpha, game_script=game_script)
+                   td_alpha=td_alpha, adjustments=adj)
     res.adjustments = adjustments
     return res
 
