@@ -528,11 +528,33 @@ function tag(x, y, text, opts){ if (!text) return; const q = proj(x, y), o = opt
   ctx.beginPath(); ctx.roundRect(bx, by, w, h, 7); ctx.fill(); ctx.stroke();
   ctx.beginPath(); ctx.moveTo(q[0] - 4, by + h); ctx.lineTo(q[0] + 4, by + h); ctx.lineTo(q[0], by + h + 5); ctx.closePath(); ctx.fill();
   ctx.fillStyle = o.color || "#fff"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(text, q[0], by + h / 2 + 0.5); }
-function ballDot(x, y, h){ const gq = proj(x, y), lift = h * 6 * gq[2];
-  ctx.beginPath(); ctx.ellipse(gq[0], gq[1] + 2, 4 * gq[2], 1.6 * gq[2], 0, 0, Math.PI * 2); ctx.fillStyle = "rgba(0,0,0,0.55)"; ctx.fill();
-  ctx.save(); ctx.shadowColor = "rgba(255,212,59,0.9)"; ctx.shadowBlur = 12;
-  ctx.beginPath(); ctx.arc(gq[0], gq[1] - lift, 4.6 * gq[2], 0, Math.PI * 2); ctx.fillStyle = "#FFD43B"; ctx.fill(); ctx.restore();
-  ctx.lineWidth = 1.2; ctx.strokeStyle = "#1a1a1a"; ctx.stroke(); }
+// Vector football centred on (x, y), nose towards angle (screen radians): 15 x 9 px at scale 1. In flight the
+// shadow stays on the turf, lift px below the ball (lift follows the flight parabola), smaller the higher it is.
+function drawFootball(ctx, x, y, angle, isAirborne, scale = 1, lift = isAirborne ? 12 : 0){
+  const up = isAirborne ? Math.max(0, lift) : 0, sh = Math.max(0.6, 1 - up / 160);
+  ctx.save(); ctx.translate(x, y); ctx.scale(scale, scale);
+  ctx.beginPath(); ctx.ellipse(0, 5 + up / scale, 7 * sh, 2.6 * sh, 0, 0, Math.PI * 2); ctx.fillStyle = "rgba(0, 0, 0, 0.45)"; ctx.fill();
+  ctx.rotate(angle); if (Math.cos(angle) < 0) ctx.scale(1, -1);        // laces and light stay on top when it goes left
+  const body = () => { ctx.beginPath(); ctx.moveTo(-7.5, 0); ctx.bezierCurveTo(-4, -6, 4, -6, 7.5, 0); ctx.bezierCurveTo(4, 6, -4, 6, -7.5, 0); ctx.closePath(); };
+  const leather = ctx.createLinearGradient(0, -4.5, 0, 4.5); leather.addColorStop(0, "#9E4B18"); leather.addColorStop(1, "#5E2A0B");
+  body(); ctx.fillStyle = leather; ctx.fill();
+  ctx.save(); body(); ctx.clip(); ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.1;   // curved stripes near the tips
+  for (const e of [-1, 1]) { ctx.beginPath(); ctx.moveTo(e * 4.4, -5); ctx.quadraticCurveTo(e * 5.6, 0, e * 4.4, 5); ctx.stroke(); }
+  ctx.restore();
+  ctx.strokeStyle = "#fff"; ctx.lineCap = "round"; ctx.lineWidth = 0.9;              // laces: seam + 3 stitches
+  ctx.beginPath(); ctx.moveTo(-2.9, -0.8); ctx.lineTo(2.9, -0.8);
+  for (const k of [-1.7, 0, 1.7]) { ctx.moveTo(k, -2.2); ctx.lineTo(k, 0.6); } ctx.stroke();
+  body(); ctx.lineJoin = "round"; ctx.lineWidth = 1.2; ctx.strokeStyle = "rgba(255, 255, 255, 0.85)"; ctx.stroke();
+  ctx.restore();
+}
+const BALL_UP = 6, arc = k => 4 * k * (1 - k);             // px per height unit; flight parabola (0 -> 1 -> 0)
+const ballXY = b => { const q = proj(b[0], b[1]); return [q[0], q[1] - (b[2] || 0) * BALL_UP * q[2], q[2]]; };
+// ball = [x, y, height] on the field; aim = two such points giving its heading; held: tucked at the carrier's side
+function putBall(ball, aim, air, held){
+  const q = ballXY(ball), a = ballXY(aim[0]), b = ballXY(aim[1]), ang = Math.atan2(b[1] - a[1], b[0] - a[0]);
+  const side = held ? (Math.cos(ang) < 0 ? -6 : 6) * q[2] : 0;
+  drawFootball(ctx, q[0] + side, q[1] + (held ? 5 * q[2] : 0), ang, air, q[2], ball[2] * BALL_UP * q[2]);
+}
 function stroke(points, color, width, dash){ if (points.length < 2) return; ctx.save(); ctx.setLineDash(dash || []);
   ctx.lineCap = "round"; ctx.lineJoin = "round"; ctx.strokeStyle = color; ctx.lineWidth = width; ctx.shadowColor = "rgba(0,0,0,0.5)"; ctx.shadowBlur = 3;
   ctx.beginPath(); points.forEach((p, i) => { const q = proj(p[0], p[1]); i ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1]); }); ctx.stroke(); ctx.restore(); }
@@ -555,10 +577,10 @@ function frame(p, t){
   const qb = f.o.find(z => z.role === "QB"), rb = f.o.find(z => z.role === "RB");
   const tdExtra = p.play_type === "touchdown" ? dir * 3 : 0;
   const endX = clampX((p.end_x != null ? p.end_x : L + dir * (p.yards_gained || 0)) + tdExtra);
-  let ball = null, label = null, chip = null, dashed = [], solid = [];
+  let ball = null, aim = null, air = false, held = true, label = null, chip = null, dashed = [], solid = [];
   if (isPass(p)) {
-    const air = p.air_yards != null ? p.air_yards : 8, cy = laneY(p.pass_direction, dir);
-    const catchP = [clampX(L + dir * air), cy], endP = [endX, cy + ((p.play_id * 37) % 7 - 3) * 0.4];
+    const airYds = p.air_yards != null ? p.air_yards : 8, cy = laneY(p.pass_direction, dir);
+    const catchP = [clampX(L + dir * airYds), cy], endP = [endX, cy + ((p.play_id * 37) % 7 - 3) * 0.4];
     const rz = nearest(f.o.filter(z => z.role === "WR" || z.role === "TE"), [L, cy]);
     const drop = [qb.x - dir * 2, qb.y];
     const caught = p.play_type === "pass_complete" || p.play_type === "touchdown";
@@ -567,17 +589,18 @@ function frame(p, t){
     if (t < 0.30) { ball = [...pos.get(qb), 0.4]; label = [pos.get(qb), p.passer_name]; }
     else if (t < 0.60) {                                   // phase 1: ball in flight on a dashed line
       const k = seg(t, 0.30, 0.60), b = lp(drop, catchP, ease(k));
-      ball = [b[0], b[1], Math.sin(Math.PI * k) * (2 + Math.abs(air) * 0.12)];
+      const H = 2 + Math.abs(airYds) * 0.12, at = z => [...lp(drop, catchP, z), arc(z) * H * 0.6];
+      ball = [b[0], b[1], arc(k) * H]; air = true; held = false; aim = [at(k - 0.02), at(k + 0.02)];   // nose up, then down
       dashed = [drop, b]; label = [drop, p.passer_name];
     } else if (caught) {                                   // phase 2: catch, tag on the receiver, solid YAC line
       dashed = [drop, catchP]; const r = lp(catchP, endP, ease(seg(t, 0.62, 1))); put(rz, r);
       ball = [r[0], r[1], 0.5]; solid = [catchP, r]; label = [r, p.receiver_name];
     } else if (p.play_type === "interception") {
       dashed = [drop, catchP]; const dfn = nearest(f.d, catchP);
-      const r = lp(catchP, [clampX(catchP[0] - dir * 7), catchP[1]], ease(seg(t, 0.62, 1))); put(dfn, r); ball = [r[0], r[1], 0.5];
+      const r = lp(catchP, [clampX(catchP[0] - dir * 7), catchP[1]], ease(seg(t, 0.62, 1))); put(dfn, r); ball = [r[0], r[1], 0.5]; aim = [endP, drop];
       chip = [catchP, "INTERCEPTED", "#FF5C5C"]; label = [catchP, p.receiver_name];
     } else {                                               // incomplete: the dashed line stops at the target
-      dashed = [drop, catchP]; const k2 = seg(t, 0.60, 0.8); ball = [catchP[0] + dir * 1.5 * k2, catchP[1] + 1.5 * k2, (1 - k2) * 0.8];
+      dashed = [drop, catchP]; const k2 = seg(t, 0.60, 0.8); ball = [catchP[0] + dir * 1.5 * k2, catchP[1] + 1.5 * k2, (1 - k2) * 0.8]; held = false; aim = [drop, catchP];
       chip = [catchP, "INCOMPLETE", "#FF9F43"];
     }
   } else if (isRush(p)) {
@@ -602,7 +625,8 @@ function frame(p, t){
     const kicker = f.o.find(z => z.role === "K"), punt = p.play_type === "punt";
     const to = punt ? [clampX(L + dir * (p.kick_yards || 40)), 26.65 + 5] : [dir > 0 ? 110 : -10, 26.65];
     const k = seg(t, PRE + 0.06, 0.9), b = lp([kicker.x, kicker.y], to, ease(k));
-    ball = [b[0], b[1], Math.sin(Math.PI * k) * (punt ? 10 : 6) + (punt ? 0 : k * 5)];
+    const high = z => arc(z) * (punt ? 10 : 6) + (punt ? 0 : z * 5), at = z => [...lp([kicker.x, kicker.y], to, z), high(z) * 0.6];
+    ball = [b[0], b[1], high(k)]; air = k > 0 && k < 1; held = false; aim = [at(k - 0.02), at(k + 0.02)];
     if (t > PRE + 0.06) dashed = [[kicker.x, kicker.y], b];
     const good = /GOOD/.test(p.description || "") && !/NO GOOD/.test(p.description || "");
     chip = t > 0.9 ? [to, punt ? `PUNT ${p.kick_yards || ""}` : `FG ${p.kick_yards} · ${good ? "GOOD" : "NO GOOD"}`,
@@ -616,7 +640,10 @@ function frame(p, t){
   stroke(solid, "#FFD43B", 3);
   const all = f.d.map(z => [z, defC]).concat(f.o.map(z => [z, offC])).sort((a, b) => pos.get(a[0])[1] - pos.get(b[0])[1]);
   for (const [z, c] of all) { const q = pos.get(z); dot(q[0], q[1], c, 7); }
-  if (ball) ballDot(ball[0], ball[1], ball[2]);
+  if (ball) {                                              // carried: nose along the last stretch of the run
+    const n = solid.length, ran = n > 1 && Math.hypot(solid[n-1][0] - solid[n-2][0], solid[n-1][1] - solid[n-2][1]) > 0.3;
+    putBall(ball, aim || (ran ? [solid[n-2], solid[n-1]] : [[L, 26.65], [L + dir, 26.65]]), air, held);
+  }
   if (label && label[1] && t >= PRE) tag(label[0][0], label[0][1], label[1]);
   if (chip) tag(chip[0][0], chip[0][1], chip[1], {bg: chip[2], border: chip[2], color: "#0B0F14", lift: 36});
 }

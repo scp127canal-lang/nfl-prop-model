@@ -396,6 +396,20 @@ def test_replay_ticker_shows_the_full_play_by_play_description(games):
     assert 'id="ctrl"' in hud and 'id="lp"' not in hud and 'id="desc"' not in hud
 
 
+def test_ball_is_a_vector_football_in_the_live_view_and_the_export(games):
+    html = sr.replay_html(games[0])
+    ball = html.split("function drawFootball(ctx, x, y, angle, isAirborne", 1)[1].split("\n}\n", 1)[0]
+    for part in ("rgba(0, 0, 0, 0.45)", "ctx.rotate(angle)", "#9E4B18", "#5E2A0B", "rgba(255, 255, 255, 0.85)", "ctx.lineWidth = 1.2",
+                 "[-1.7, 0, 1.7]", "quadraticCurveTo"):              # shadow, heading, leather, outline, 3 stitches, stripes
+        assert part in ball, part
+    assert "ballDot" not in html
+    # one frame() draws both the live field and the exported one; the name tag is painted after the ball
+    frame = html.split("function frame(p, t){", 1)[1].split("function stateAt(", 1)[0]
+    assert frame.index("putBall(ball,") < frame.index("tag(label[0][0]")
+    assert "drawFootball(ctx," in html.split("function putBall(", 1)[1].split("\n}\n", 1)[0]
+    assert "frame(p, t);" in html.split("function renderFieldTo(", 1)[1].split("function compose(", 1)[0]
+
+
 # ---------------------------------------------------------------- closing broadcast sequence
 def test_quarter_scores_add_up_to_the_final(games, inputs):
     for g in games:
