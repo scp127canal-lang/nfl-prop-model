@@ -197,14 +197,16 @@ def test_seed_reproduces_and_median_picks_the_closest(inputs):
     b = ss.simulate_snap_by_snap(inputs, seed=11, scenario="random", calibrate_points=False)
     assert [p["description"] for p in a.plays] == [p["description"] for p in b.plays]
     m = ss.simulate_snap_by_snap(inputs, seed=11, scenario="median", n_candidates=12, calibrate_points=False)
-    t = inputs.targets
-
-    def dist(seed):
-        aw, ho, pa, ph = ss._summary(ss._Game(inputs, seed, record=False).run())
-        return ((aw - t["away_points"]) / 7) ** 2 + ((ho - t["home_points"]) / 7) ** 2 + \
-            ((pa - t["away_plays"]) / 8) ** 2 + ((ph - t["home_plays"]) / 8) ** 2
-    d = {s: dist(s) for s in range(11, 23)}
+    starters = ss.starter_targets(inputs)
+    assert starters
+    d = {s: ss.typical_loss(ss._Game(inputs, s, record=False).run(), inputs, starters)[0] for s in range(11, 23)}
     assert m.seed == min(d, key=d.get)
+    # without game_sim medians for the starters it falls back to the score / plays distance
+    bare = dataclasses.replace(inputs, player_medians={})
+    t = inputs.targets
+    m0 = ss.simulate_snap_by_snap(bare, seed=11, scenario="median", n_candidates=12, calibrate_points=False)
+    d0 = {s: ss._distance(ss._summary(ss._Game(bare, s, record=False).run()), t) for s in range(11, 23)}
+    assert m0.seed == min(d0, key=d0.get)
     assert (m.away_score, m.home_score) == ss._summary(ss._Game(inputs, m.seed, record=False).run())[:2]
     with pytest.raises(ValueError):
         ss.simulate_snap_by_snap(inputs, scenario="best")
@@ -507,3 +509,100 @@ def test_excluded_players_never_play_and_their_volume_moves(inputs):
     new, _ = ss.exclude_players(inputs, [qb])
     starters = new.players[new.players["is_starting_qb"].astype(bool) & (new.players["team"] == team)]
     assert qb not in set(starters["gsis_id"]) and len(starters) <= 1
+
+
+# ======================================================================================
+# Alignment with game_sim's player medians
+# ======================================================================================
+def test_starter_targets_cover_qb_rb1_wr1_wr2_te1(inputs):
+    st = ss.starter_targets(inputs)
+    p = inputs.players
+    for side, team in (("away", inputs.away), ("home", inputs.home)):
+        mine = {(s["role"], s["stat"]): s for s in st if s["team"] == team}
+        assert {("QB", "pass_yds"), ("QB", "pass_tds"), ("QB", "rush_yds"), ("RB1", "rush_yds"),
+                ("WR1", "reception_yds")} <= set(mine)
+        r = p[p["team"] == team]
+        rb1 = r[r["position"] == "RB"].sort_values("carry_share", ascending=False).iloc[0]
+        assert mine[("RB1", "rush_yds")]["gsis_id"] == str(rb1["gsis_id"])
+        assert mine[("QB", "pass_yds")]["gsis_id"] == str(r[r["is_starting_qb"].astype(bool)].iloc[0]["gsis_id"])
+        assert all(s["sd"] > 0 for s in mine.values())
+    # after an exclusion the next man up becomes RB1
+    rb1 = [s for s in st if s["role"] == "RB1" and s["side"] == "away"][0]
+    less, _ = ss.exclude_players(inputs, [rb1["gsis_id"]])
+    new = [s for s in ss.starter_targets(less) if s["role"] == "RB1" and s["side"] == "away"]
+    assert not new or new[0]["gsis_id"] != rb1["gsis_id"]
+
+
+def test_typical_loss_weights_score_and_starters(inputs):
+    g = ss._Game(inputs, 5, record=False).run()
+    st = ss.starter_targets(inputs)
+    loss, score_err, player_err = ss.typical_loss(g, inputs, st)
+    assert loss == pytest.approx(ss.TYPICAL_SCORE_WEIGHT * score_err + ss.TYPICAL_PLAYER_WEIGHT * player_err)
+    assert (ss.TYPICAL_SCORE_WEIGHT, ss.TYPICAL_PLAYER_WEIGHT) == (0.4, 0.6)
+    assert ss.typical_loss(g, inputs, [])[0] == pytest.approx(score_err)
+    assert ss.MEDIAN_CANDIDATES == 150
+
+
+@pytest.fixture(scope="module")
+def typical_full(con):
+    """The default typical game (150 candidates, fixed seed) next to a 10,000-trial Monte Carlo run."""
+    gid, home, away = con.execute("SELECT game_id, home_team, away_team FROM schedules WHERE week = ? ORDER BY game_id "
+                                  "LIMIT 1", [UPCOMING_WEEK]).fetchone()
+    prepared = gs.prepare_game(gid, con=con, depth={})
+    sim = gs.simulate_game(gid, con=con, seed=3, n_trials=10_000, depth={})
+    inp = ss.snap_inputs(prepared, away, home, sim)
+    return inp, sim, ss.simulate_snap_by_snap(inp, scenario="typical")
+
+
+def test_typical_starters_sit_inside_their_game_sim_p20_p80(typical_full):
+    inp, sim, g = typical_full
+    checked = 0
+    for s in ss.starter_targets(inp):
+        if (s["role"], s["stat"]) not in (("RB1", "rush_yds"), ("QB", "pass_yds")):
+            continue
+        row = g.box_score[s["side"]].get(s["gsis_id"])
+        x = row[ss.BOX_FIELDS.index(ss.KEY_STATS[s["stat"]])] if row else 0
+        lo, hi = np.percentile(sim.sample(s["gsis_id"], s["stat"]), [20, 80])
+        assert lo <= x <= hi, f"{s['name']} {s['stat']} {x} outside game_sim P20-P80 [{lo}, {hi}]"
+        checked += 1
+    assert checked == 4                                             # both QBs and both RB1s
+
+
+def test_typical_beats_most_candidates(typical_full):
+    inp, _, g = typical_full
+    st = ss.starter_targets(inp)
+    base = ss.scenario_seed(inp.game_id, "typical")
+    losses = [ss.typical_loss(ss._Game(inp, base + i, record=False).run(), inp, st)[0] for i in range(30)]
+    chosen = ss.typical_loss(ss._Game(inp, g.seed, record=False).run(), inp, st)[0]
+    assert chosen <= min(losses) and base <= g.seed < base + ss.MEDIAN_CANDIDATES
+    assert "titulares" in g.note
+
+
+def test_qb_carries_follow_the_game_sim_projection(inputs):
+    """Scrambles count against the QB's carry share (game_sim's team carry pool), so his carries and rush
+    yards across many games land on the Monte Carlo's instead of carry share + every scramble on top."""
+    games = [ss._Game(inputs, 3000 + i, record=False).run() for i in range(120)]
+    for side, team in (("away", inputs.away), ("home", inputs.home)):
+        off = games[0].teams[side]
+        qb = str(off.qb["gsis_id"])
+        car = np.array([(g.box[side].get(qb) or [0] * len(ss.BOX_FIELDS))[ss.BOX_FIELDS.index("car")] for g in games])
+        yds = np.array([(g.box[side].get(qb) or [0] * len(ss.BOX_FIELDS))[ss.BOX_FIELDS.index("rush_yds")] for g in games])
+        med = inputs.player_medians[qb]["rush_yds"]
+        assert abs(np.median(yds) - med[0]) <= 0.5 * med[1] + 5
+        assert car.mean() < 8                                      # never the old doubled volume
+        if off.qb_rush_j is not None:
+            assert 0.0 <= off.scramble_keep <= 1.0
+            assert off.dw.sum() == pytest.approx(1.0) and off.dw[off.qb_rush_j] <= off.cw[off.qb_rush_j] + 1e-12
+
+
+def test_pocket_qb_scrambles_are_mostly_handed_back(inputs):
+    """A QB with a tiny carry share keeps only c / f of the scrambles and gets no designed run."""
+    p = inputs.players.copy()
+    qb = p["is_starting_qb"].astype(bool) & (p["team"] == inputs.away)
+    p.loc[qb, "carry_share"] = 0.005
+    inp = dataclasses.replace(inputs, players=p)
+    off = ss._Game(inp, 1, record=False).teams["away"]
+    assert off.qb_rush_j is not None and off.scramble_keep < 0.5 and off.dw[off.qb_rush_j] == 0.0
+    yds = [(g.box["away"].get(str(off.qb["gsis_id"])) or [0] * 12)[ss.BOX_FIELDS.index("rush_yds")]
+           for g in (ss._Game(inp, 4000 + i, record=False).run() for i in range(60))]
+    assert np.median(yds) < 15 and max(yds) < 60

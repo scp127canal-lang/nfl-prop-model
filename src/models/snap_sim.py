@@ -12,8 +12,12 @@ market-total tilt of the pass rate. Yards come from the same distributions as ``
 Scoring is not drawn from the points model here: it emerges from the drives. To stay consistent with
 the market-anchored game model each game first runs ``CALIBRATION_PILOTS`` quick games and scales the
 team's yards per play (bounded, :data:`YARDS_SCALE_BOUNDS`) so its mean points approach
-``TeamParams.pred_points``. ``scenario="median"`` then plays ``MEDIAN_CANDIDATES`` games and keeps the
-one closest to ``game_sim``'s median score and play volume; ``"random"`` keeps the first.
+``TeamParams.pred_points``. ``scenario="typical"`` then plays ``MEDIAN_CANDIDATES`` games and keeps the
+one closest to ``game_sim``'s median score and its starters' medians (:func:`typical_loss`);
+``"alternative"`` an upset; ``"random"`` keeps the first.
+
+QB carries are anchored to game_sim: scrambles count against the QB's carry share (game_sim puts
+them in the team's carry pool) and every QB carry draws from his own yards-per-carry Gamma.
 
 Field geometry: ``yardline`` is the offense's distance from its own goal line (0-100; 75 = the
 opponent's 25) and ``field_x`` the ball on a fixed field (0 = away end zone, 100 = home end zone).
@@ -45,7 +49,14 @@ KICKOFF_YARDLINE = 35            # 2025 kickoff rule: touchbacks to the 35
 TOUCHBACK_YARDLINE = 20
 XP_PROB = 0.945
 WP_SD = 13.5
-MEDIAN_CANDIDATES = 50
+MEDIAN_CANDIDATES = 150
+# Typical-game loss (:func:`typical_loss`): every error is z = (x - game_sim median) / game_sim SD.
+TYPICAL_SCORE_WEIGHT = 0.4       # RMS z of the two final scores
+TYPICAL_PLAYER_WEIGHT = 0.6      # RMS z of the starters' key stats (:func:`starter_targets`)
+SCORE_SD_FALLBACK = 10.0         # points SD when there is no Monte Carlo run
+# game_sim stat -> box field of the starters' key stats
+KEY_STATS = {"pass_yds": "pass_yds", "pass_tds": "pass_td", "rush_yds": "rush_yds", "reception_yds": "rec_yds"}
+STAT_SD_FLOOR = {"pass_yds": 15.0, "pass_tds": 0.5, "rush_yds": 8.0, "reception_yds": 8.0}
 ALTERNATIVE_MAX_CANDIDATES = 200   # keep looking for an underdog win up to this many games
 SCENARIOS = ("typical", "alternative", "random")
 CALIBRATION_PILOTS = 30
@@ -87,6 +98,10 @@ class SnapInputs:
     yards_scale: dict[str, float] = field(default_factory=dict)
     tempo_scale: dict[str, float] = field(default_factory=dict)
     summary_10k: dict[str, Any] | None = None     # :func:`sim_summary` of the game's Monte Carlo run
+    # game_sim medians and SDs (given he plays) of the :data:`KEY_STATS`: gsis_id -> stat -> (median, sd);
+    # plus ``score_sd`` (away / home points SD). Read by the typical scenario, see :func:`typical_loss`.
+    player_medians: dict[str, dict[str, tuple[float, float]]] = field(default_factory=dict)
+    score_sd: dict[str, float] = field(default_factory=dict)
     availability: bool = False    # game_sim's availability block: uncertain players (play_prob < 1) may sit
 
 
@@ -112,9 +127,23 @@ def snap_inputs(prepared: gs.PreparedGame, away: str, home: str, sim: gs.SimResu
     else:
         targets = {f"{side}_{k}": float(getattr(params[t], f"pred_{k}")) for side, t in (("away", away), ("home", home))
                    for k in ("points", "plays")}
-    summary = sim_summary(sim, away, home, spread_line) if sim is not None and {away, home} <= set(sim.teams) else None
+    has_sim = sim is not None and {away, home} <= set(sim.teams)
+    summary = sim_summary(sim, away, home, spread_line) if has_sim else None
+    medians: dict[str, dict[str, tuple[float, float]]] = {}
+    score_sd: dict[str, float] = {}
+    if has_sim:
+        score_sd = {side: float(np.std(sim.teams[t]["points"])) for side, t in (("away", away), ("home", home))}
+        for pid in players["gsis_id"].astype(str):
+            if pid not in sim.stats:
+                continue
+            medians[pid] = {}
+            for stat in KEY_STATS:
+                if stat in sim.stats[pid]:
+                    x = np.asarray(sim.sample(pid, stat), float)
+                    medians[pid][stat] = (float(np.median(x)), max(float(np.std(x)), STAT_SD_FLOOR[stat]))
     return SnapInputs(prepared.game_id, away, home, players, params, rates, targets, summary_10k=summary,
-                      availability=bool(prepared.adjustments_flags.get("availability")))
+                      availability=bool(prepared.adjustments_flags.get("availability")),
+                      player_medians=medians, score_sd=score_sd)
 
 
 def ensure_snap_qbs(players: pd.DataFrame, teams: Sequence[str]) -> pd.DataFrame:
@@ -305,10 +334,47 @@ class _Team:
         self.rush_shape = (ypc + gs.RUSH_SHIFT) ** 2 / sd ** 2
         self.rush_scale = sd ** 2 / (ypc + gs.RUSH_SHIFT)
         self.pass_rate = inp.pass_rate[team]
+        self._anchor_qb_carries(p)
         self.runoff = RUNOFF_BASE * LEAGUE_PLAYS / max(float(p.pred_plays), 40.0) * float(inp.tempo_scale.get(team, 1.0))
         self.int_rate = float(self.qb["int_rate"]) if self.qb else float(p.int_rate)
         self.recv_rows = self.recv.to_dict("records")
         self.rush_rows = self.rush.to_dict("records")
+
+    def _anchor_qb_carries(self, p: gs.TeamParams) -> None:
+        """Split the starting QB's carry share between scrambles and designed runs as game_sim does.
+
+        In game_sim scrambles join the team's carries (plays - dropbacks + scrambles) and *all* carries
+        are split by carry share, so the QB's expected carries are ``c x (designed + scrambles)``. Here a
+        scramble is a play of its own, so with ``f`` = the expected scramble fraction of the team's
+        carries: when ``c >= f`` every scramble is the QB's and he keeps ``(c - f) / (1 - f)`` of the
+        designed runs; when ``c < f`` he gets no designed run and keeps a scramble with ``c / f`` (the
+        rest become a designed run by a non-QB). Either way his carries match game_sim's, and each
+        carry's yards come from his own shifted Gamma (ypc, ``RUSH_SD["QB"]``)."""
+        self.dw, self.cw_no_qb = self.cw, self.cw
+        self.qb_rush_j: int | None = None
+        self.scramble_keep = 0.0
+        if self.qb is None or not len(self.rush):
+            return
+        hit = np.flatnonzero(self.rush["gsis_id"].astype(str).to_numpy() == str(self.qb["gsis_id"]))
+        others = self.cw.copy()
+        if len(hit):
+            self.qb_rush_j = int(hit[0])
+            others[self.qb_rush_j] = 0.0
+        self.cw_no_qb = others / others.sum() if others.sum() > 0 else others
+        if self.qb_rush_j is None:
+            return
+        c = float(self.cw[self.qb_rush_j])
+        pr = float(self.pass_rate)
+        scr = pr * (1 - float(p.sack_rate)) * float(p.scramble_rate)
+        f = scr / (scr + (1 - pr)) if scr + (1 - pr) > 0 else 0.0
+        if f <= 0:
+            return
+        self.scramble_keep = float(min(c / f, 1.0))
+        q = max(c - f, 0.0) / (1 - f) if f < 1 else 0.0
+        if self.cw_no_qb.sum() <= 0:
+            q = 1.0
+        self.dw = (1 - q) * self.cw_no_qb
+        self.dw[self.qb_rush_j] = q
 
 
 class _Game:
@@ -580,7 +646,11 @@ class _Game:
             self._gain(res)
             return False
         if rng.random() < p.scramble_rate:
-            yds = int(round(rng.gamma(1.4, 5.0) - 1))
+            if off.cw_no_qb.sum() > 0 and (off.qb_rush_j is None or rng.random() >= off.scramble_keep):
+                return self._rush(res, no_qb=True)          # in game_sim this carry is a teammate's
+            j = off.qb_rush_j
+            yds = int(round(rng.gamma(off.rush_shape[j], off.rush_scale[j]) - gs.RUSH_SHIFT if j is not None
+                            else rng.gamma(1.4, 5.0) - 1))              # no rusher at all on the roster
             d = DIRECTIONS[rng.choice(3, p=DIRECTION_P)]
             res.update(type="rush", primary=qb, yards=yds, direction=d,
                        desc=f"{qn} scrambles {_dir_text(d)} for {_yards(yds)}")
@@ -650,13 +720,15 @@ class _Game:
             self.down += 1
         return True
 
-    def _rush(self, res: dict[str, Any]) -> bool:
+    def _rush(self, res: dict[str, Any], no_qb: bool = False) -> bool:
+        """A run. ``no_qb``: a scramble game_sim gives to a teammate (drawn by carry share without the QB)."""
         off_s = self.poss
         off = self.teams[off_s]
         rng = self.rng
-        if len(off.rush) == 0:
+        w = off.cw_no_qb if no_qb else off.dw
+        if len(off.rush) == 0 or w.sum() <= 0:
             return self._pass(res)
-        j = int(rng.choice(len(off.rush), p=off.cw))
+        j = int(rng.choice(len(off.rush), p=w))
         r = off.rush_rows[j]
         pid = str(r["gsis_id"])
         yds = int(round(rng.gamma(off.rush_shape[j], off.rush_scale[j]) - gs.RUSH_SHIFT))
@@ -908,13 +980,73 @@ def underdog(inp: SnapInputs) -> str:
     return "away" if a <= h else "home"
 
 
+def starter_targets(inp: SnapInputs) -> list[dict[str, Any]]:
+    """The starters whose game_sim medians the typical game aims at, per team: the starting QB (pass
+    yards, pass TDs and rush yards, so a pocket QB does not run for 50), RB1 (rush yards; most carry
+    share) and WR1 / WR2 / TE1 (reception yards; most target share). Read from the current inputs, so after :func:`exclude_players` the next man up takes
+    the role. Only players with a game_sim median (``inp.player_medians``) are listed."""
+    out: list[dict[str, Any]] = []
+    p = inp.players.assign(gsis_id=inp.players["gsis_id"].astype(str))
+    for side, team in (("away", inp.away), ("home", inp.home)):
+        r = p[p["team"] == team]
+        picks: list[tuple[str, pd.Series, tuple[str, ...]]] = []
+        qb = r[r["is_starting_qb"].astype(bool)]
+        if len(qb):
+            picks.append(("QB", qb.iloc[0], ("pass_yds", "pass_tds", "rush_yds")))
+        for pos, n, col, stat in (("RB", 1, "carry_share", "rush_yds"), ("WR", 2, "target_share", "reception_yds"),
+                                  ("TE", 1, "target_share", "reception_yds")):
+            g = r[(r["position"] == pos) & (r[col] > 0)].sort_values(col, ascending=False, kind="stable").head(n)
+            picks += [(f"{pos}{k + 1}", row, (stat,)) for k, (_, row) in enumerate(g.iterrows())]
+        for role, row, stats in picks:
+            med = inp.player_medians.get(row["gsis_id"], {})
+            for stat in stats:
+                if stat in med:
+                    out.append({"side": side, "team": team, "role": role, "gsis_id": row["gsis_id"],
+                                "name": row["player_name"], "stat": stat, "median": med[stat][0], "sd": med[stat][1]})
+    return out
+
+
+def typical_loss(g: "_Game", inp: SnapInputs, starters: Sequence[Mapping[str, Any]]) -> tuple[float, float, float]:
+    """(loss, score error, starters error) of one game: ``TYPICAL_SCORE_WEIGHT`` x the RMS z of the two
+    final scores against game_sim's median points plus ``TYPICAL_PLAYER_WEIGHT`` x the root mean square z
+    of the starters' key stats against their game_sim medians (z = error / game_sim SD; the score term is
+    an RMS too: one starter far off costs more than several a little off). A starter who sits in
+    this game (availability draw) is left out: game_sim's medians are given that he plays. Without
+    starters the loss is the score error."""
+    t = inp.targets
+    errs = []
+    for side in ("away", "home"):
+        want = t.get(f"{side}_points", inp.params[inp.away if side == "away" else inp.home].pred_points)
+        sd = max(float(inp.score_sd.get(side, SCORE_SD_FALLBACK)), 1.0)
+        errs.append((g.score[side] - want) / sd)
+    score_err = float(np.sqrt(np.mean(np.square(errs))))
+    perr = []
+    for s in starters:
+        if s["gsis_id"] in g.teams[s["side"]].sitting:
+            continue
+        row = g.box[s["side"]].get(s["gsis_id"])
+        x = row[BOX_FIELDS.index(KEY_STATS[s["stat"]])] if row else 0
+        perr.append((x - s["median"]) / s["sd"])
+    if not perr:
+        return score_err, score_err, float("nan")
+    player_err = float(np.sqrt(np.mean(np.square(perr))))
+    return TYPICAL_SCORE_WEIGHT * score_err + TYPICAL_PLAYER_WEIGHT * player_err, score_err, player_err
+
+
 def _pick_typical(inp: SnapInputs, base: int, n: int) -> tuple[int, str]:
+    """Of the ``n`` games from ``base``, the one with the lowest :func:`typical_loss` (first on ties).
+    Without game_sim medians for the starters (no Monte Carlo run) it falls back to :func:`_distance`
+    (score and plays)."""
+    starters = starter_targets(inp)
     best, chosen = None, base
     for i in range(n):
-        d = _distance(_summary(_Game(inp, base + i, record=False).run()), inp.targets)
+        g = _Game(inp, base + i, record=False).run()
+        d = typical_loss(g, inp, starters)[0] if starters else _distance(_summary(g), inp.targets)
         if best is None or d < best:
             best, chosen = d, base + i
-    return chosen, "el más cercano a la mediana del Monte Carlo"
+    if not starters:
+        return chosen, "el más cercano a la mediana del Monte Carlo"
+    return chosen, "el más cercano a las medianas del Monte Carlo (marcador y titulares)"
 
 
 def _pick_alternative(inp: SnapInputs, base: int, n: int) -> tuple[int, str]:
@@ -951,8 +1083,10 @@ def simulate_snap_by_snap(game_inputs: SnapInputs, seed: int | None = None, scen
 
     Scenarios (``"median"`` is an alias of ``"typical"``):
 
-    * ``"typical"``: of ``n_candidates`` games, the one closest to ``game_inputs.targets`` (game_sim's
-      median points and plays per team; points weighted by 1/7, plays by 1/8);
+    * ``"typical"``: of ``n_candidates`` games, the one with the lowest :func:`typical_loss`: 40% the
+      final score against game_sim's median points, 60% the starters' key stats (QB pass yards / TDs / rush yards,
+      RB1 rush yards, WR1 / WR2 / TE1 reception yards) against their game_sim medians, every error in
+      game_sim SDs (without a Monte Carlo run: closest score and plays, :func:`_distance`);
     * ``"alternative"``: an upset, see :func:`_pick_alternative`;
     * ``"random"``: the game drawn from ``seed``.
 
