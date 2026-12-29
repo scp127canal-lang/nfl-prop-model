@@ -18,6 +18,19 @@ Matching to the slate (:func:`match_to_players`) uses the Sleeper ``gsis_id`` wh
 the entity-resolution name normaliser (``entity_resolution.normalize_name``) restricted to the
 player's team, with a strict fuzzy fallback (score >= 92, unambiguous) on the same team.
 
+Active rosters
+--------------
+:func:`fetch_live_rosters` reads every team's official roster from ESPN
+(``.../teams/{team_id}/roster``; team ids from ``.../teams``) and keeps the skill players
+(QB / RB / FB / WR / TE) with their current team, official position and roster group, mapped to
+nflverse roster statuses: offense / defense / special teams -> ``ACT``, injured reserve / out ->
+``RES``, suspended -> ``SUS``, practice squad -> ``DEV``; an active-roster player whose ESPN
+injury designation is out (Out / IR / ...) is ``INA``. :func:`roster_index` turns the frame into
+``{team: set(normalized names)}`` of active players plus the official position per
+``(team, name)``. A team whose roster request fails is simply missing from the result, so it
+never empties a team. ``player_usage`` overlays this snapshot on nflverse's ``rosters`` for
+upcoming games, and the dashboard re-applies it (30-min cache, :func:`get_live_rosters`).
+
 Live data is only used for the dashboard's *upcoming* slate; it never enters historical
 feature rows (rule 3). Under pytest a live request is refused unless an ``httpx.Client`` is
 injected, like ``weather_client``. Setting ``NFL_LIVE_INJURIES=0`` disables the feeds.
@@ -46,6 +59,13 @@ CACHE_TTL_S = 900
 SKILL_POSITIONS = {"QB", "RB", "FB", "WR", "TE"}
 AUTO_OUT_STATUSES = ("Out", "IR", "Suspended", "Inactive", "PUP")
 FUZZY_MIN_SCORE = 92.0
+ESPN_TEAMS_URL = "https://site.web.api.espn.com/apis/site/v2/sports/football/nfl/teams"
+ESPN_ROSTER_URL = "https://site.web.api.espn.com/apis/site/v2/sports/football/nfl/teams/{team_id}/roster"
+ROSTER_TTL_S = 1800
+ESPN_GROUP_STATUS = {"offense": "ACT", "defense": "ACT", "specialteam": "ACT", "specialteams": "ACT",
+                     "injuredreserveorout": "RES", "injuredreserve": "RES", "suspended": "SUS",
+                     "practicesquad": "DEV"}
+ROSTER_COLUMNS = ["team", "player_name", "norm_name", "position", "roster_status", "espn_group", "espn_id"]
 COLUMNS = ["player_name", "norm_name", "team", "position", "status", "raw_status", "gsis_id", "source",
            "reported_at"]
 
@@ -69,6 +89,27 @@ def normalize_status(raw: Any) -> str | None:
     if s.startswith("injury_status_"):
         s = s.removeprefix("injury_status_").replace("_", " ")
     return _STATUS_MAP.get(s)
+
+
+def normalize_player_name(name: Any) -> str:
+    """Name key shared by ``player_features`` and the live feeds (``entity_resolution.normalize_name``):
+    accents, case, periods, apostrophes, hyphens and extra spaces removed, generational suffixes
+    (jr, sr, ii, iii, iv, v) dropped, common nicknames unified, so 'Michael Penix Jr.' ==
+    'Michael Penix' and 'Brian Robinson Jr.' == 'Brian Robinson'."""
+    return er.normalize_name(None if name is None else str(name))
+
+
+def normalize_team(team: Any) -> str | None:
+    """Team key (nflverse abbreviation): 'WSH' -> 'WAS', 'LAR' -> 'LA', 'JAC' -> 'JAX', names too."""
+    return er.team_to_abbr(None if team is None else str(team))
+
+
+def live_qbs(rosters: pd.DataFrame | None) -> dict[str, list[str]]:
+    """team -> names of the QBs on the official active roster (for game_sim's emergency QB rule)."""
+    if rosters is None or len(rosters) == 0:
+        return {}
+    a = rosters[(rosters["roster_status"] == "ACT") & (rosters["position"] == "QB")]
+    return {t: sorted(g["player_name"]) for t, g in a.groupby("team")}
 
 
 def _empty() -> pd.DataFrame:
@@ -221,3 +262,109 @@ def match_to_players(injuries: pd.DataFrame, players: pd.DataFrame) -> pd.DataFr
         found[pid] = {"gsis_id": pid, "live_status": r.status, "live_source": r.source,
                       "live_reported_at": r.reported_at, "auto_out": r.status in AUTO_OUT_STATUSES}
     return pd.DataFrame(list(found.values()), columns=cols)
+
+
+# ======================================================================================
+# Active rosters (ESPN)
+# ======================================================================================
+def parse_espn_teams(payload: dict) -> dict[str, str]:
+    """ESPN teams JSON -> {nflverse team abbreviation: ESPN team id}."""
+    out = {}
+    for sport in (payload or {}).get("sports") or []:
+        for league in sport.get("leagues") or []:
+            for item in league.get("teams") or []:
+                t = item.get("team") or {}
+                abbr = er.team_to_abbr(t.get("abbreviation")) or er.team_to_abbr(t.get("displayName"))
+                if abbr and t.get("id") is not None:
+                    out[abbr] = str(t["id"])
+    return out
+
+
+def parse_espn_roster(payload: dict, team: str | None = None) -> pd.DataFrame:
+    """One team's ESPN roster JSON -> skill-player rows (team, name, official position, status)."""
+    t = (payload or {}).get("team") or {}
+    team = team or er.team_to_abbr(t.get("abbreviation")) or er.team_to_abbr(t.get("displayName"))
+    rows = []
+    for group in (payload or {}).get("athletes") or []:
+        key = str(group.get("position") or "").replace(" ", "").lower()
+        status = ESPN_GROUP_STATUS.get(key)
+        if status is None or not team:
+            continue
+        for a in group.get("items") or []:
+            pos = ((a.get("position") or {}).get("abbreviation") or "").upper()
+            name = a.get("fullName") or a.get("displayName")
+            if pos not in SKILL_POSITIONS or not name:
+                continue
+            st_ = status
+            injury = normalize_status(((a.get("injuries") or [{}])[0] or {}).get("status"))
+            if st_ == "ACT" and injury in AUTO_OUT_STATUSES:
+                st_ = "INA"              # on the active roster but ruled out (e.g. ESPN 'Out'): not playing
+            rows.append({"team": team, "player_name": name, "norm_name": er.normalize_name(name), "position": pos,
+                         "roster_status": st_, "espn_group": group.get("position"), "espn_id": str(a.get("id") or "")})
+    return pd.DataFrame(rows, columns=ROSTER_COLUMNS) if rows else pd.DataFrame(columns=ROSTER_COLUMNS)
+
+
+def fetch_live_rosters(client: httpx.Client | None = None, teams: Sequence[str] | None = None) -> dict[str, Any]:
+    """Uncached fetch of the official rosters: ``{"rosters": DataFrame, "teams": [teams read],
+    "fetched_at": iso, "errors": [...]}``. A failing team is reported and left out."""
+    out: dict[str, Any] = {"rosters": pd.DataFrame(columns=ROSTER_COLUMNS), "teams": [], "fetched_at": None, "errors": []}
+    if not live_enabled(client):
+        out["errors"].append("live rosters disabled (pytest or NFL_LIVE_INJURIES=0)")
+        return out
+    own = client is None
+    client = client or httpx.Client(timeout=TIMEOUT_S, follow_redirects=True,
+                                    headers={"User-Agent": "nfl-prop-model/1.0"})
+    frames = []
+    try:
+        try:
+            r = client.get(ESPN_TEAMS_URL)
+            r.raise_for_status()
+            ids = parse_espn_teams(r.json())
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            logger.warning("live rosters: team list failed: %s", exc)
+            out["errors"].append(f"teams: {type(exc).__name__}")
+            return out
+        for team, tid in sorted(ids.items()):
+            if teams is not None and team not in teams:
+                continue
+            try:
+                r = client.get(ESPN_ROSTER_URL.format(team_id=tid))
+                r.raise_for_status()
+                df = parse_espn_roster(r.json(), team)
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                logger.warning("live rosters: %s failed: %s", team, exc)
+                out["errors"].append(f"{team}: {type(exc).__name__}")
+                continue
+            if (df["roster_status"] == "ACT").any():     # an empty parse never wipes a team
+                frames.append(df)
+                out["teams"].append(team)
+    finally:
+        if own:
+            client.close()
+    if frames:
+        out["rosters"] = pd.concat(frames, ignore_index=True)
+    out["fetched_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    logger.info("live rosters: %d skill players on %d teams (%d errors)", len(out["rosters"]), len(out["teams"]),
+                len(out["errors"]))
+    return out
+
+
+@st.cache_data(ttl=ROSTER_TTL_S, show_spinner="Checking official active rosters (ESPN)…")
+def get_live_rosters() -> dict[str, Any]:
+    """Cached (30 min, shared across sessions) :func:`fetch_live_rosters`."""
+    return fetch_live_rosters()
+
+
+def roster_index(rosters: pd.DataFrame | None) -> dict[str, Any]:
+    """``{"by_team": {team: set(normalized names of ACT players)}, "positions": {(team, name):
+    position}, "status": {(team, name): roster status}}`` (every listed player for the last two)."""
+    idx: dict[str, Any] = {"by_team": {}, "positions": {}, "status": {}}
+    if rosters is None or len(rosters) == 0:
+        return idx
+    for r in rosters.itertuples(index=False):
+        idx["by_team"].setdefault(r.team, set())
+        if r.roster_status == "ACT":
+            idx["by_team"][r.team].add(r.norm_name)
+        idx["positions"][(r.team, r.norm_name)] = r.position
+        idx["status"][(r.team, r.norm_name)] = r.roster_status
+    return idx

@@ -10,7 +10,8 @@ What is copied
 * Full copies of the tables the UI and simulations read: ``team_features``, ``player_features``,
   ``player_id_map``, ``schedules``, ``backtest_results``, ``backtest_bets``, ``raw_odds``,
   ``td_predictions``, ``rosters`` and ``players`` (the last two feed the entity resolver, rule 4), and
-  ``defense_vs_position`` (DvP factors; the slim ``player_weekly`` can't rebuild it), plus
+  ``defense_vs_position`` (DvP factors; the slim ``player_weekly`` can't rebuild it),
+  ``defense_scheme`` / ``player_scheme`` (pressure and pass-depth profiles, built from ``pbp``), plus
   ``odds_snapshots`` (one row per selection per Pull Live Odds, for historical CLV; skipped if absent).
   ``player_features`` already carries the roster-only rows (backups / depth players with no recent
   snaps, e.g. a QB2) built by ``player_usage``, so the full active roster reaches the UI selectors.
@@ -59,7 +60,7 @@ DEFAULT_MAX_MB = 40.0
 
 FULL_TABLES = ["team_features", "player_features", "player_id_map", "schedules", "backtest_results",
                "backtest_bets", "raw_odds", "td_predictions", "rosters", "players", "defense_vs_position",
-               "odds_snapshots"]
+               "odds_snapshots", "defense_scheme", "player_scheme"]
 REQUIRED_TABLES = {"team_features", "player_features", "schedules"}
 PLAYER_WEEKLY_COLUMNS = ["gsis_id", "player_name", "player_display_name", "position", "team", "game_id",
                          "season", "week", "season_type", "game_date", "targets", "receptions",

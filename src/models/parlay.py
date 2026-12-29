@@ -63,7 +63,7 @@ def leg_indicator(leg: Mapping[str, Any], sim: gs.SimResult | None,
     pid = leg.get("gsis_id")
     if sim is None or stat is None or not isinstance(pid, str) or pid not in sim.stats or stat not in sim.stats[pid]:
         return None
-    x = np.asarray(sim.get(pid, stat), float)
+    x = np.asarray(getattr(sim, "raw", sim.get)(pid, stat), float)     # per trial (a leg's trials must line up with the others')
     if name in ("Yes", "No"):
         k = line if line is not None and line > 0.5 else 0.5
         yes = (x > k).astype(float)

@@ -17,6 +17,7 @@ import pandas as pd
 import streamlit as st
 
 from src.app import components as ui
+from src.app import snap_replay_component as snap_ui
 from src.app import state
 from src.evaluation import devig as dv
 from src.ingestion import odds_client as oc
@@ -365,7 +366,7 @@ def explorer_tab(version: str, settings: state.Settings) -> None:
         return
     depth = state.depth_json(state.applied_depth_spec())
     c1, c2 = st.columns(2)
-    gid = c1.selectbox("Game", games["game_id"], key="exp_game",
+    gid = c1.selectbox("Game", games["game_id"], key="exp_game", on_change=state.sync_snap_from_explorer,
                        format_func=dict(zip(games["game_id"], games["label"])).get)
     game = games.set_index("game_id").loc[gid].to_dict()
     weather = state.game_weather(version, gid)
@@ -395,7 +396,13 @@ def explorer_tab(version: str, settings: state.Settings) -> None:
     away_t, home_t = str(game["away_team"]), str(game["home_team"])
     board = (state.gs.scoreboard_projection(base_sim.teams[away_t]["points"], base_sim.teams[home_t]["points"])
              if {away_t, home_t} <= set(base_sim.teams) else None)
-    ui.scoreboard_card(board, away_t, home_t)
+    starters = {t: state.matchup_starters(base_sim, t) for t in (away_t, home_t)}
+    if state.selected_game_id() is None:
+        state.sync_snap_game(gid)
+    st.button("🏈 Ver Simulación Snap-by-Snap de este Juego", key="exp_open_snap", type="primary",
+              on_click=state.open_snap_tab, args=(gid,),
+              help=f"Abre la pestaña {SNAP_TAB} con {away_t} @ {home_t} ya cargado.")
+    ui.matchup_card(board, away_t, home_t, starters, state.matchup_insights(base_sim, away_t, home_t))
     player = pool.set_index("gsis_id").loc[pid].copy()
     player["gsis_id"] = pid
     _team_adjustment_note(base_sim, str(player["team"]), labels)
@@ -520,8 +527,175 @@ def _team_adjustment_note(sim, team: str, labels: dict) -> None:
     moved = {k: v for k, v in dvp.items() if abs(v - 1) > 0.005}
     if moved:
         parts.append("defense vs. position: " + ", ".join(f"{k.replace('_', ' ')} ×{v:.2f}" for k, v in moved.items()))
+    sch = (getattr(sim, "scheme", None) or {}).get(team) or {}
+    if sch.get("applied") and abs(float(sch.get("qb_pressure_factor", 1.0)) - 1) > 0.005:
+        parts.append(f"scheme: pass rush of {sch.get('defense')} ×{float(sch['qb_pressure_factor']):.2f}")
     if parts:
         st.caption(f"**{team} depth adjustments:** " + " · ".join(parts))
+
+
+SNAP_TAB = state.SNAP_TAB
+
+
+WHATIF_TAB = state.WHATIF_TAB
+
+
+def _rotation(sim, team: str):
+    """A team's active QB / RB / WR / TE in the base simulation, starting QB first then by usage."""
+    pl = sim.players
+    r = pl[(pl["team"] == team) & pl["gsis_id"].isin(set(sim.stats)) & pl["position"].isin(state.gs.WHAT_IF_POSITIONS)]
+    r = r.assign(_qb=r["is_starting_qb"].astype(bool), _u=r["target_share"] + r["carry_share"])
+    return r.sort_values(["_qb", "_u"], ascending=False)
+
+
+def whatif_tab(version: str, settings: state.Settings) -> None:
+    """🧪 Simulate a game 10,000 times without one or more players and compare it with the base."""
+    st.subheader("Simulador What-If (Sin Jugadores)")
+    st.caption("Marca jugadores como OUT para simular el partido sin ellos. Se aplica la misma lógica que una baja del "
+               "sidebar: su snap / target / carry share pasa a 0, su volumen se reparte entre los compañeros activos, "
+               "entra el QB suplente si el titular falta y se ajusta la eficiencia de pase. Base y What-If usan la "
+               "misma semilla, así que los cambios miden la baja y no el ruido del Monte Carlo.")
+    games = state.cached_explorer_games(version, bool(st.session_state.get("exp_past", False)))
+    if games.empty:
+        st.info("No simulatable games (need `player_features` rows).")
+        return
+    ids = games["game_id"].tolist()
+    active = state.selected_game_id() or st.session_state.get("exp_game")
+    gid = st.selectbox("Partido", ids, index=ids.index(active) if active in ids else 0, key="wi_game",
+                       format_func=dict(zip(games["game_id"], games["label"])).get)
+    game = games.set_index("game_id").loc[gid].to_dict()
+    away, home = str(game["away_team"]), str(game["home_team"])
+    spec = state.applied_depth_spec()
+    wjson = state.weather_json(state.game_weather(version, gid))
+    try:
+        base = state.cached_simulation(version, gid, "{}", state.WHATIF_TRIALS, settings.seed, state.depth_json(spec), wjson)
+    except ValueError as exc:
+        st.warning(str(exc))
+        return
+    names = base.players.set_index("gsis_id")
+    label = lambda x: f"{names.at[x, 'player_name']} ({names.at[x, 'position']})"  # noqa: E731
+    c1, c2 = st.columns(2)
+    out_a = c1.multiselect(f"OUT (Simular sin ellos) · {away} — Visitante", _rotation(base, away)["gsis_id"].tolist(),
+                           format_func=label, key=f"wi_out_away_{gid}", placeholder="Elige jugadores de la rotación")
+    out_h = c2.multiselect(f"OUT (Simular sin ellos) · {home} — Local", _rotation(base, home)["gsis_id"].tolist(),
+                           format_func=label, key=f"wi_out_home_{gid}", placeholder="Elige jugadores de la rotación")
+    out = list(out_a) + list(out_h)
+    st.button(f"⚡ Correr {state.WHATIF_TRIALS:,} Simulaciones What-If", key="wi_run", type="primary", disabled=not out,
+              on_click=state.run_what_if, args=(gid, out))
+    res = st.session_state.get("wi_result") or {}
+    ran = [x for x in res.get("out", []) if x in names.index] if res.get("game_id") == gid else []
+    if not ran:
+        st.info("Elige uno o varios jugadores y pulsa **⚡ Correr** para ver el impacto.")
+        return
+    if sorted(ran) != sorted(out):
+        st.caption("La selección cambió desde la última corrida: pulsa **⚡ Correr** para actualizar.")
+    wspec = state.what_if_spec(base.players, spec, ran)
+    try:
+        wi = state.cached_simulation(version, gid, "{}", state.WHATIF_TRIALS, settings.seed, state.depth_json(wspec), wjson)
+    except ValueError as exc:
+        st.warning(str(exc))
+        return
+    st.markdown("#### Sin " + ", ".join(f"**{label(x)}**" for x in ran))
+    backups = state.gs.what_if_backup_qbs(base.players, ran)
+    notes = [f"QB suplente de {t}: **{names.at[q, 'player_name']}** (eficiencia de pase "
+             f"×{wi.adjustments.get(t, {}).get('qb_efficiency', state.gs.BACKUP_QB_EFFICIENCY):.2f})"
+             for t, q in backups.items() if q in names.index]
+    summary = state.gs.what_if_game_summary(base, wi, away, home)
+    ui.what_if_kpis(summary, away, home)
+    if max(abs(summary["delta"]["p_away"]), abs(summary["delta"]["total"])) < 0.005:
+        notes.append("El marcador no cambia: el modelo proyecta los puntos por equipo (ratings y mercado) y las bajas "
+                     "solo reparten el volumen dentro del equipo. El ajuste por receptores titulares ausentes "
+                     "(`missing_starter_penalty`) está apagado porque el audit no mostró mejora fuera de muestra.")
+    for n in notes:
+        st.caption(n)
+    st.markdown("##### Top beneficiados & perjudicados")
+    lines = state.what_if_lines(state.cached_game_main_lines(version, gid, settings.devig_method,
+                                                             settings.sharp_priority()), base.players)
+    impact = state.gs.what_if_impact(base, wi, ran, lines)
+    ui.what_if_impact_table(impact)
+    st.caption("Yardas: pase (QB), carrera + recepción (RB), recepción (WR / TE). Línea de mercado: la línea principal "
+               "más cotizada en The Odds API para el mercado de la posición; la probabilidad de mercado está sin vig "
+               "(sharp primero). Fair odds = momio justo de la P(Over) What-If.")
+    st.button("🏈 Ver Simulación Snap-by-Snap con estas Bajas", key="wi_open_snap", on_click=state.open_snap_with_out,
+              args=(gid, ran), help=f"Abre {SNAP_TAB} con {away} @ {home} simulado sin estos jugadores.")
+
+
+def snap_tab(version: str, settings: state.Settings) -> None:
+    """Broadcast-style replay of one game simulated snap by snap: pick the game and the mode here
+    (synced with Player Sim and the What-If tab) and optionally re-simulate it without some players."""
+    st.subheader("Snap-by-Snap Sim Replay")
+    games = state.cached_explorer_games(version, bool(st.session_state.get("exp_past", False)))
+    if games.empty:
+        st.info("No simulatable games (need `player_features` rows).")
+        return
+    ids = games["game_id"].tolist()
+    gid = state.selected_game_id() or st.session_state.get("exp_game")
+    if gid not in ids:
+        gid = ids[0]
+    if state.selected_game_id() != gid:
+        state.sync_snap_game(gid)
+    if st.session_state.get("snap_game_select") != gid:   # follow selections made elsewhere
+        st.session_state["snap_game_select"] = gid
+    game = games.set_index("game_id").loc[gid].to_dict()
+    away, home = str(game["away_team"]), str(game["home_team"])
+    with st.container(horizontal=True, vertical_alignment="bottom", gap="small"):
+        st.selectbox("Seleccionar Partido", ids, key="snap_game_select", on_change=state.on_snap_game_select,
+                     format_func=dict(zip(games["game_id"], games["label"])).get, width=340,
+                     help="Cualquier partido de la jornada; sincronizado con Player Sim y el Simulador What-If.")
+        label = st.segmented_control("Modo", list(state.SNAP_SCENARIOS), default=next(iter(state.SNAP_SCENARIOS)),
+                                     required=True, key="snap_scenario",
+                                     help=" · ".join(state.SNAP_SCENARIO_HELP.values()))
+        scenario = state.SNAP_SCENARIOS[label]
+        if scenario == "random":
+            st.button("🎲 Generar Nueva Aleatoria", key="snap_new", on_click=state.new_snap_random)
+    spec = state.applied_depth_spec()
+    wjson = state.weather_json(state.game_weather(version, gid))
+    try:
+        base = state.cached_simulation(version, gid, "{}", settings.n_trials, settings.seed, state.depth_json(spec), wjson)
+    except ValueError as exc:
+        st.warning(str(exc))
+        return
+    names = base.players.set_index("gsis_id")
+    label_of = lambda x: f"{names.at[x, 'player_name']} ({names.at[x, 'position']})"  # noqa: E731
+    out = [x for x in state.snap_out(gid) if x in names.index]
+    with st.expander("🧪 Simular Bajas (What-If Out)", expanded=True):
+        c1, c2 = st.columns(2)
+        for col, side, team, title in ((c1, "away", away, "Visitante"), (c2, "home", home, "Local")):
+            opts = _rotation(base, team)["gsis_id"].tolist()
+            key = f"snap_out_{side}_{gid}"
+            kw = {} if key in st.session_state else {"default": [x for x in out if x in opts]}
+            col.multiselect(f"{title} · {team}", opts, format_func=label_of, key=key,
+                            placeholder="Jugadores OUT (QB / RB / WR / TE activos)", **kw)
+        with st.container(horizontal=True, gap="small"):
+            st.button("⚡ Aplicar Bajas y Re-simular Partido", key="snap_apply_out", type="primary",
+                      on_click=state.apply_snap_out, args=(gid,),
+                      help="Re-simula las simulaciones del resumen y el partido jugada por jugada sin estos jugadores: "
+                           "su volumen pasa a sus compañeros y entra el QB suplente si el titular falta.")
+            st.button("🔄 Restaurar Plantillas Completas", key="snap_restore", on_click=state.restore_snap_rosters,
+                      disabled=not out and not any(st.session_state.get(f"snap_out_{s}_{gid}") for s in ("away", "home")))
+    if out:
+        spec = state.what_if_spec(base.players, spec, out)
+        st.warning("⚠️ Simulación What-If · Sin: " + ", ".join(f"**{names.at[x, 'player_name']}** "
+                                                               f"({names.at[x, 'position']}, {names.at[x, 'team']})" for x in out))
+    try:
+        snap = state.cached_snap_game(version, gid, scenario,
+                                      state.snap_random_seed() if scenario == "random" else None,
+                                      settings.n_trials, settings.seed, state.depth_json(spec), wjson, json.dumps(sorted(out)))
+    except ValueError as exc:
+        st.warning(str(exc))
+        return
+    snap_ui.render_snap_replay(snap)
+    plays = snap.frame()
+    scrimmage = plays[~plays["play_type"].isin(["punt", "field_goal"])]
+    t = snap.targets
+    st.caption(f"Final **{snap.away} {snap.away_score} – {snap.home_score} {snap.home}** · {len(plays)} snaps "
+               f"({len(scrimmage)} de scrimmage) · mediana del Monte Carlo {snap.away} {t.get('away_points', 0):.0f} – "
+               f"{t.get('home_points', 0):.0f} {snap.home} · {snap.note} · semilla {snap.seed}")
+    with st.expander("Play-by-play completo"):
+        cols = ["play_id", "quarter", "clock", "possession", "down", "distance", "yard_label", "play_type",
+                "yards_gained", "air_yards", "yac_yards", "description", "away_score", "home_score", "win_prob_away"]
+        st.dataframe(plays[cols], hide_index=True, width="stretch", key="snap_pbp", alt="Jugadas del partido simulado",
+                     column_config={"win_prob_away": st.column_config.NumberColumn(f"WP {snap.away}", format="percent")})
 
 
 def _reset_sliders(k: str, ts: float, cs: float, ss: float) -> None:
@@ -758,7 +932,9 @@ def main() -> None:
         return
     version = state.db_version()
     settings = sidebar(version)
-    t1, t2, t3, t4 = st.tabs(["📈 +EV Scanner", "🎲 Player Sim & Alt Lines", "🛒 Line Shopper", "📊 Backtest & CLV"])
+    # on_change="rerun" only to know which tab is open: the What-If and snap-by-snap tabs simulate only when shown
+    t1, t2, t6, t3, t4, t5 = st.tabs(["📈 +EV Scanner", "🎲 Player Sim & Alt Lines", WHATIF_TAB, "🛒 Line Shopper",
+                                      "📊 Backtest & CLV", SNAP_TAB], key="main_tabs", on_change="rerun")
     with t1:
         scanner_tab(version, settings)
     with t2:
@@ -767,6 +943,12 @@ def main() -> None:
         shopper_tab(version, settings)
     with t4:
         backtest_tab(version, settings)
+    if t6.open:                     # two 10,000-trial sims: only when the tab is shown (both cached)
+        with t6:
+            whatif_tab(version, settings)
+    if t5.open:
+        with t5:
+            snap_tab(version, settings)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,17 @@ about 0.05:
     pace_multiplier          -0.02 [-0.19, +0.15] / -0.10 [-0.27, +0.07]
     missing_starter_penalty  -0.03 [-0.28, +0.23] / -0.20 [-0.43, +0.01]; where it applies (256 team-games)
                              passing yards came out 8.6% too low with it and 4.5% too high without it
+
+``scheme_matchup`` (added 2026-12-28) was checked the same way, on vs. off with the other defaults:
+2024-25 +0.01 [-0.04, +0.05] / 0.00 [-0.04, +0.04] (seed noise +-0.05), 2026 weeks 1-15 -0.05 [-0.13, +0.04] /
+-0.02 [-0.10, +0.05], only receiving yards slightly better (-0.17% MAE). No measurable gain, so off; the
+Matchup Simulation Card still reports the pass-rush / depth context and the factor it would apply.
+
+``availability`` (added 2026-12-28, ``scripts/evaluate_recent_slate.py``): uncertain RBs sit in some trials and
+props are read given that the player plays. Decided on 2026 weeks 1-13 (193 games), checked on weeks 14-16
+(47): CRPS -0.14% / -0.11%, rushing-yards bias -2.6% -> +0.9% / -6.3% -> -2.2%, rush attempts -5.4% -> -2.0% /
+-8.7% -> -4.6%; MAE +0.2% / +0.4% (the mean MAE rewards a low projection). Extending it to WR / TE hurt
+receptions (+0.8% CRPS), so RB / FB only.
 """
 
 from __future__ import annotations
@@ -28,6 +39,8 @@ MODEL_ADJUSTMENTS: dict[str, bool] = {
     "qb_long_carry_ewma": True,        # QB carry share from span 8 / 12 EWMAs (feature *build* time)
     "weather": True,                   # wind / cold / rain penalties on the passing game
     "missing_starter_penalty": False,  # passing efficiency loss when WR1 / WR2 / TE1 are out (depth mode)
+    "scheme_matchup": False,           # opposing pass rush x QB pressure splits, short / deep YPA x target depth
+    "availability": True,              # uncertain RBs (Questionable, returning, low snaps) sit in some trials
 }
 
 

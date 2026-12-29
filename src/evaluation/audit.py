@@ -51,6 +51,7 @@ ACTUAL = {"pass_yds": "passing_yards", "pass_tds": "passing_tds", "pass_attempts
           "receptions": "receptions", "reception_yds": "receiving_yards", "rush_tds": "rushing_tds",
           "rec_tds": "receiving_tds"}
 MIN_SHARE = 0.04
+SCHEME_TABLES = (gs.SCHEME_TABLE, gs.PLAYER_SCHEME_TABLE)
 RUNNING_QB_SHARE = 0.16      # top ~25% of starting QBs by pre-game carry share
 MIN_WIND_OR_COLD = (gs.WIND_THRESHOLD_MPH, gs.COLD_TEMP_F)
 _WEEKLY = ["gsis_id", "game_id", "season", "week", "team", "position", "game_date", "season_type", "targets",
@@ -92,7 +93,7 @@ def prepare(db_path: str | Path, cache: Path) -> None:
     with duckdb.connect(str(db_path), read_only=True) as con:
         def dump(name: str, sql: str) -> None:
             con.execute(f"COPY ({sql}) TO '{(cache / name).as_posix()}.parquet' (FORMAT PARQUET)")
-        for t in ("schedules", "team_features", "defense_vs_position"):
+        for t in ("schedules", "team_features", "defense_vs_position", *SCHEME_TABLES):
             dump(t, f"SELECT * FROM {t}")
         dump("player_weekly", f"SELECT {', '.join(_WEEKLY)} FROM player_weekly")
         dump("team_game_actuals", gs.TEAM_GAME_ACTUALS_SQL)
@@ -109,6 +110,9 @@ def open_snapshot(cache: Path, features: str = "long") -> duckdb.DuckDBPyConnect
     con = duckdb.connect(config={"threads": 1})
     for t in ("schedules", "team_features", "defense_vs_position", "player_weekly", "team_game_actuals", "snaps"):
         con.execute(f"CREATE TABLE {t} AS SELECT * FROM '{(cache / t).as_posix()}.parquet'")
+    for t in SCHEME_TABLES:          # optional: snapshots taken before the scheme block simply lack them
+        if (cache / f"{t}.parquet").exists():
+            con.execute(f"CREATE TABLE {t} AS SELECT * FROM '{(cache / t).as_posix()}.parquet'")
     con.execute(f"""CREATE TABLE player_features AS
                     SELECT * FROM '{(cache / f"player_features_{features}").as_posix()}.parquet'""")
     return con
@@ -179,7 +183,7 @@ def score_game(sim: gs.SimResult, actual: pd.DataFrame, played: set[str], starte
         if not stats:
             continue
         for stat in [*stats, *TD_STATS, "anytime_td"]:
-            x = sim.stats[pid][stat].astype(float)
+            x = sim.sample(pid, stat).astype(float)
             if stat == "anytime_td":
                 x = (x > 0).astype(float)
                 y = float(a is not None and a["rushing_tds"] + a["receiving_tds"] > 0)

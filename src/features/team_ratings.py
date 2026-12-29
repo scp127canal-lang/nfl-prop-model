@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Sequence
 
 import duckdb
+import numpy as np
 import pandas as pd
 
 logger = logging.getLogger(__name__)
@@ -286,14 +287,188 @@ def build_defense_vs_position(con: duckdb.DuckDBPyConnection, table: str = DVP_T
     return len(df)
 
 
+# ======================================================================================
+# Defensive scheme & pressure -> DuckDB ``defense_scheme``
+# ======================================================================================
+# Per defense, over its last ``SCHEME_WINDOW`` played games (dropbacks, garbage time removed):
+#
+# * ``blitz_rate``  = dropbacks with ``number_of_pass_rushers >= 5`` / dropbacks with a rusher count;
+# * ``pressure_rate`` = (``was_pressure`` or sack or QB hit) / dropbacks when ``participation`` covers
+#   >= ``SCHEME_MIN_COVERAGE`` of the window (``pressure_source = 'participation'``; it includes hurries),
+#   else sack or QB hit / dropbacks (``'pbp'``). ``league_pressure_rate`` uses the same source;
+# * ``man_coverage_rate`` / ``zone_coverage_rate`` = share of dropbacks with a MAN / ZONE label;
+# * ``hit_sack_rate`` (sack or QB hit), always from ``pbp``, and passing yards per attempt allowed on short
+#   (``air_yards < DEEP_AIR_YARDS``) and deep passes, shrunk toward the league.
+#
+# nflverse publishes ``participation`` (rushers, pressure, coverage) with a season of lag: 2026 has none.
+# So the simulator's scheme multiplier uses only the pbp measures (hit / sack rate, short / deep YPA), the
+# same in training seasons and in live games; blitz / pressure / coverage stay informative columns
+# (NaN without data). Point-in-time: a game sees the defense's games strictly before its date, and the
+# league baseline is the trailing ``SCHEME_LEAGUE_DAYS`` before that date.
+SCHEME_WINDOW = 6
+SCHEME_TABLE = "defense_scheme"
+SCHEME_MIN_COVERAGE = 0.8
+SCHEME_MIN_DROPBACKS = 60          # fewer known plays in the window -> blitz / coverage rates are NaN
+SCHEME_LEAGUE_DAYS = 730
+DEEP_AIR_YARDS = 15
+SCHEME_SHRINK = {"hit_sack": 200.0, "short": 200.0, "deep": 100.0}   # pseudo dropbacks / attempts
+_SCHEME_SUMS = ("db_n", "hit_sack_n", "press_yds", "clean_yds", "part_n", "pressure_n", "rush_n", "blitz_n",
+                "cov_n", "man_n", "zone_n", "short_n", "short_yds", "deep_n", "deep_yds")
+
+
+def _columns(con: duckdb.DuckDBPyConnection, table: str) -> set[str]:
+    return {r[0] for r in con.execute(f"DESCRIBE {table}").fetchall()} if _has_table(con, table) else set()
+
+
+def scheme_plays_sql(con: duckdb.DuckDBPyConnection) -> str:
+    """One row per dropback (REG / POST, no two-point tries or spikes, garbage time removed) with the
+    scheme flags. ``pass_yds`` = passing yards credited to the passer (0 on sacks, incompletions,
+    scrambles). Optional columns that a table lacks fall back to neutral values (no participation ->
+    NULL rushers / pressure / coverage)."""
+    pc, ac = _columns(con, "pbp"), _columns(con, "participation")
+
+    def col(name: str, default: str, cols: set[str] = pc, alias: str = "p") -> str:
+        return f"{alias}.{name}" if name in cols else default
+
+    yards = ("COALESCE(p.passing_yards, 0)" if "passing_yards" in pc
+             else "CASE WHEN COALESCE(p.complete_pass, 0) = 1 THEN COALESCE(p.yards_gained, 0) ELSE 0 END")
+    join = ac >= {"game_id", "play_id"}
+    part = "LEFT JOIN participation pa ON pa.game_id = p.game_id AND pa.play_id = p.play_id" if join else ""
+    pa = {n: col(n, d, ac, "pa") if join else d for n, d in (("was_pressure", "NULL::BOOLEAN"),
+          ("number_of_pass_rushers", "NULL::INTEGER"), ("defense_man_zone_type", "NULL::VARCHAR"))}
+    return f"""
+    SELECT p.game_id, p.play_id, p.posteam, p.defteam, {col("passer_player_id", "NULL::VARCHAR")} AS passer_id,
+           {col("receiver_player_id", "NULL::VARCHAR")} AS receiver_id, p.epa,
+           (COALESCE(p.sack, 0) = 1 OR COALESCE({col("qb_hit", "0")}, 0) = 1)::INT AS hit_sack,
+           ({yards})::DOUBLE AS pass_yds,
+           CASE WHEN COALESCE(p.pass_attempt, 0) = 1 AND COALESCE(p.sack, 0) = 0 AND p.air_yards IS NOT NULL
+                THEN (p.air_yards >= {DEEP_AIR_YARDS})::INT END AS deep,
+           {pa["was_pressure"]} AS was_pressure, {pa["number_of_pass_rushers"]} AS pass_rushers,
+           {pa["defense_man_zone_type"]} AS man_zone
+    FROM pbp p {part}
+    WHERE p.season_type IN ('REG', 'POST') AND p.posteam IS NOT NULL AND p.defteam IS NOT NULL
+      AND COALESCE(p.qb_dropback, 0) = 1 AND COALESCE(p.two_point_attempt, 0) = 0
+      AND COALESCE({col("qb_spike", "0")}, 0) = 0 AND {_not_garbage('p')}
+    """
+
+
+def defense_scheme_game_stats(con: duckdb.DuckDBPyConnection) -> pd.DataFrame:
+    """Per (defense ``team``, played game): the sums behind every ``defense_scheme`` rate."""
+    if not _has_table(con, "pbp"):
+        return pd.DataFrame()
+    df = con.execute(f"""
+        WITH d AS ({scheme_plays_sql(con)})
+        SELECT d.game_id, s.game_date, d.defteam AS team,
+               COUNT(*)::DOUBLE AS db_n,
+               SUM(hit_sack)::DOUBLE AS hit_sack_n,
+               SUM(pass_yds) FILTER (WHERE hit_sack = 1) AS press_yds,
+               SUM(pass_yds) FILTER (WHERE hit_sack = 0) AS clean_yds,
+               COUNT(was_pressure)::DOUBLE AS part_n,
+               COUNT(*) FILTER (WHERE was_pressure IS NOT NULL AND (was_pressure OR hit_sack = 1))::DOUBLE
+                   AS pressure_n,
+               COUNT(pass_rushers)::DOUBLE AS rush_n,
+               COUNT(*) FILTER (WHERE pass_rushers >= 5)::DOUBLE AS blitz_n,
+               COUNT(*) FILTER (WHERE man_zone IN ('MAN_COVERAGE', 'ZONE_COVERAGE'))::DOUBLE AS cov_n,
+               COUNT(*) FILTER (WHERE man_zone = 'MAN_COVERAGE')::DOUBLE AS man_n,
+               COUNT(*) FILTER (WHERE man_zone = 'ZONE_COVERAGE')::DOUBLE AS zone_n,
+               COUNT(*) FILTER (WHERE deep = 0)::DOUBLE AS short_n,
+               SUM(pass_yds) FILTER (WHERE deep = 0) AS short_yds,
+               COUNT(*) FILTER (WHERE deep = 1)::DOUBLE AS deep_n,
+               SUM(pass_yds) FILTER (WHERE deep = 1) AS deep_yds
+        FROM d JOIN schedules s ON s.game_id = d.game_id
+        WHERE s.game_date IS NOT NULL
+        GROUP BY ALL""").df()
+    df["game_date"] = pd.to_datetime(df["game_date"])
+    return df.fillna({c: 0.0 for c in _SCHEME_SUMS})
+
+
+def league_scheme_baseline(stats: pd.DataFrame, days: int = SCHEME_LEAGUE_DAYS) -> pd.DataFrame:
+    """League sums over the ``days`` before each game date (exclusive), one row per distinct date
+    ``league_date`` = the first day these sums are valid for (the day after the last game in them)."""
+    daily = stats.groupby("game_date")[list(_SCHEME_SUMS)].sum().sort_index()
+    cum = daily.cumsum()
+    idx = cum.index
+    when = idx.union(idx + pd.Timedelta(days=1))
+    upto = idx.searchsorted(when, side="left") - 1                          # last game date < d
+    old = idx.searchsorted(when - pd.Timedelta(days=days), side="left") - 1  # last game date < d - days
+    keep = upto >= 0
+    vals = cum.to_numpy()[upto[keep]] - np.where((old[keep] >= 0)[:, None], cum.to_numpy()[np.maximum(old[keep], 0)], 0.0)
+    base = pd.DataFrame(vals, columns=[f"l_{c}" for c in _SCHEME_SUMS])
+    base.insert(0, "league_date", when[keep])
+    return base
+
+
+def _rate(num: pd.Series, den: pd.Series, min_den: float = 1.0) -> pd.Series:
+    return (num / den.where(den >= min_den)).astype(float)
+
+
+def compute_defense_scheme(con: duckdb.DuckDBPyConnection, window: int = SCHEME_WINDOW) -> pd.DataFrame:
+    """One row per (defense ``team``, scheduled game) incl. upcoming games; see the block comment above."""
+    sched = con.execute("""
+        SELECT game_id, game_date, home_team AS team FROM schedules WHERE game_date IS NOT NULL
+        UNION ALL SELECT game_id, game_date, away_team FROM schedules WHERE game_date IS NOT NULL""").df()
+    sched["game_date"] = pd.to_datetime(sched["game_date"])
+    stats = defense_scheme_game_stats(con)
+    if sched.empty or stats.empty:
+        return pd.DataFrame(columns=["game_id", "game_date", "team", "scheme_games"])
+    a = stats.sort_values(["team", "game_date", "game_id"]).reset_index(drop=True)
+    roll = a.groupby("team")[list(_SCHEME_SUMS)].rolling(window, min_periods=1).sum().reset_index(level=0, drop=True)
+    roll = roll.add_prefix("w_")
+    roll["scheme_games"] = a.groupby("team").cumcount().clip(upper=window - 1) + 1
+    roll["team"], roll["last_date"] = a["team"], a["game_date"]
+    s = pd.merge_asof(sched.sort_values("game_date"), roll.sort_values("last_date"), left_on="game_date",
+                      right_on="last_date", by="team", allow_exact_matches=False, direction="backward")
+    s = pd.merge_asof(s, league_scheme_baseline(a).sort_values("league_date"), left_on="game_date",
+                      right_on="league_date", direction="backward")
+    s["scheme_games"] = s["scheme_games"].fillna(0).astype(int)
+    w = {c: s[f"w_{c}"].fillna(0.0) for c in _SCHEME_SUMS}
+    lg = {c: s[f"l_{c}"] for c in _SCHEME_SUMS}
+
+    out = s[["game_id", "game_date", "team", "scheme_games"]].copy()
+    out["dropbacks"] = w["db_n"]
+    out["blitz_rate"] = _rate(w["blitz_n"], w["rush_n"], SCHEME_MIN_DROPBACKS)
+    out["league_blitz_rate"] = _rate(lg["blitz_n"], lg["rush_n"])
+    out["man_coverage_rate"] = _rate(w["man_n"], w["cov_n"], SCHEME_MIN_DROPBACKS)
+    out["zone_coverage_rate"] = _rate(w["zone_n"], w["cov_n"], SCHEME_MIN_DROPBACKS)
+    out["hit_sack_rate"] = _rate(w["hit_sack_n"], w["db_n"])
+    out["league_hit_sack_rate"] = _rate(lg["hit_sack_n"], lg["db_n"])
+    covered = (w["part_n"] >= SCHEME_MIN_COVERAGE * w["db_n"]) & (w["db_n"] >= SCHEME_MIN_DROPBACKS)
+    out["pressure_source"] = np.where(covered, "participation", "pbp")
+    out["pressure_rate"] = np.where(covered, _rate(w["pressure_n"], w["part_n"]), out["hit_sack_rate"])
+    out["league_pressure_rate"] = np.where(covered, _rate(lg["pressure_n"], lg["part_n"]), out["league_hit_sack_rate"])
+    # shrunk toward the league (what the simulator uses)
+    k = SCHEME_SHRINK
+    out["hit_sack_rate_shrunk"] = (w["hit_sack_n"] + k["hit_sack"] * out["league_hit_sack_rate"]) / (w["db_n"] + k["hit_sack"])
+    for b in ("short", "deep"):
+        league = _rate(lg[f"{b}_yds"], lg[f"{b}_n"])
+        out[f"league_{b}_ypa"] = league
+        out[f"{b}_ypa_allowed"] = (w[f"{b}_yds"] + k[b] * league) / (w[f"{b}_n"] + k[b])
+        out[f"{b}_ypa_ratio"] = (out[f"{b}_ypa_allowed"] / league).where(league > 0)
+        out[f"league_{b}_share"] = _rate(lg[f"{b}_n"], lg["short_n"] + lg["deep_n"])
+    out["league_pressured_ypd"] = _rate(lg["press_yds"], lg["hit_sack_n"])
+    out["league_clean_ypd"] = _rate(lg["clean_yds"], lg["db_n"] - lg["hit_sack_n"])
+    return out.sort_values(["game_date", "game_id", "team"]).reset_index(drop=True)
+
+
+def build_defense_scheme(con: duckdb.DuckDBPyConnection, table: str = SCHEME_TABLE) -> int:
+    df = compute_defense_scheme(con)
+    df["game_date"] = pd.to_datetime(df["game_date"]).dt.date
+    con.register("_scheme_df", df)
+    con.execute(f"CREATE OR REPLACE TABLE {table} AS SELECT * FROM _scheme_df")
+    con.unregister("_scheme_df")
+    logger.info("Wrote %d rows to %s", len(df), table)
+    return len(df)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Build point-in-time team features + defense vs. position.")
+    p = argparse.ArgumentParser(description="Build point-in-time team features, defense vs. position and scheme.")
     p.add_argument("--db-path", type=Path, default=DEFAULT_DB_PATH)
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     with duckdb.connect(str(args.db_path)) as con:
         build_team_features(con)
         build_defense_vs_position(con)
+        build_defense_scheme(con)
     return 0
 
 

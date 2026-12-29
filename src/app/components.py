@@ -224,6 +224,82 @@ def score_label(home: str, away: str, home_pts: int, away_pts: int) -> str:
     return f"{home} {home_pts} – {away_pts} {away}"
 
 
+def win_split_bar(away: str, home: str, p_away: float, p_home: float, p_tie: float = 0.0) -> str:
+    """HTML for a two-colour win-probability bar (away left, home right); ties split evenly."""
+    a = 100 * (p_away + p_tie / 2)
+    a = float(np.clip(a, 0, 100))
+    seg = ("display:flex;align-items:center;padding:0 0.7rem;font-weight:700;font-size:0.9rem;"
+           f"color:{PAPER};white-space:nowrap;overflow:hidden;")
+    return (f"<div class='win-split' role='img' aria-label='Probabilidad de victoria: {away} {100 * p_away:.1f}%, "
+            f"{home} {100 * p_home:.1f}%' style='display:flex;height:2.1rem;border-radius:999px;overflow:hidden;"
+            f"border:1px solid {CARD_BORDER};margin:0.2rem 0 0.6rem 0'>"
+            f"<div style='{seg}width:{a:.2f}%;background:{SERIES[0]};justify-content:flex-start'>"
+            f"{away} {100 * p_away:.1f}%</div>"
+            f"<div style='{seg}width:{100 - a:.2f}%;background:{SERIES[1]};justify-content:flex-end'>"
+            f"{100 * p_home:.1f}% {home}</div></div>")
+
+
+MATCHUP_COLUMN_CONFIG = {
+    "Pase": st.column_config.NumberColumn("Pase", format="%.0f", help="Yardas de pase (media)"),
+    "Carrera": st.column_config.NumberColumn("Carrera", format="%.0f", help="Yardas por tierra (media)"),
+    "Rec": st.column_config.NumberColumn("Rec", format="%.0f", help="Yardas de recepción (media)"),
+    "TD pase": st.column_config.NumberColumn("TD pase", format="%.1f", help="TDs de pase del QB (media)"),
+    "TD": st.column_config.NumberColumn("TD", format="%.2f", help="TDs propios por tierra + recepción (media)"),
+}
+
+
+def matchup_card(board: dict | None, away: str, home: str, starters: dict[str, pd.DataFrame] | None = None,
+                 insights: Sequence[str] = (), top: int = 3) -> None:
+    """Broadcast-style Matchup Simulation Card: win % split bar, projected score, the ``top`` exact
+    scores, active starters side by side (QB / RB1 / WR1 / WR2 / TE1) and the key matchup insights.
+
+    ``board`` is ``game_sim.scoreboard_projection`` output (None = no team points simulated);
+    ``starters`` maps team -> ``state.matchup_starters``; ``insights`` are markdown strings."""
+    with st.container(border=True, key="scoreboard"):
+        st.markdown("**:material/sports_football: Simulación del partido** · <span class='small-note'>Matchup "
+                    "Simulation Card</span>", unsafe_allow_html=True)
+        if not board:
+            st.caption("Sin puntos de equipo simulados para este partido.")
+            return
+        n = board["n_trials"]
+        st.markdown(win_split_bar(away, home, board["p_away"], board["p_home"], board["p_tie"]),
+                    unsafe_allow_html=True)
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric(f"{away} · visitante", f"{board['away_mean']:.1f}",
+                  help=f"Puntos promedio de {away} en {n:,} simulaciones · mediana {board['away_median']:.0f}")
+        c2.metric(f"Win {away}", f"{board['p_away']:.1%}", help=f"P({away} > {home}) en las simulaciones")
+        c3.metric(f"Win {home}", f"{board['p_home']:.1%}", help=f"P({home} > {away}) en las simulaciones")
+        c4.metric(f"{home} · local", f"{board['home_mean']:.1f}",
+                  help=f"Puntos promedio de {home} en {n:,} simulaciones · mediana {board['home_median']:.0f}")
+        scores = board["top_scores"][:top]
+        st.caption(f"Marcador proyectado promedio **{away} {board['away_mean']:.1f} — {home} {board['home_mean']:.1f}** "
+                   f"· mediana {away} {board['away_median']:.0f} – {board['home_median']:.0f} {home} · empate "
+                   f"{board['p_tie']:.1%} · Top {len(scores)} marcadores exactos de {n:,} simulaciones:")
+        with st.container(horizontal=True, gap="small", key="scoreboard_top"):
+            for s in scores:
+                with st.container(border=True):
+                    st.markdown(f"**{score_label(home, away, s['home'], s['away'])}**")
+                    st.caption(f"{s['prob']:.1%} · justo {fmt_american(s['fair_american'])}")
+        if starters:
+            st.markdown("**Titulares activos** · <span class='small-note'>proyección media de las simulaciones</span>",
+                        unsafe_allow_html=True)
+            cols = st.columns(2)
+            for col, team, side in ((cols[0], away, "visitante"), (cols[1], home, "local")):
+                df = starters.get(team)
+                with col:
+                    st.markdown(f"**{team}** · {side}")
+                    if df is None or df.empty:
+                        st.caption("Sin titulares simulados.")
+                        continue
+                    st.dataframe(df.drop(columns=["gsis_id"], errors="ignore"), hide_index=True, width="stretch",
+                                 column_config=MATCHUP_COLUMN_CONFIG, key=f"matchup_starters_{side}",
+                                 alt=f"Proyección media de los titulares de {team}")
+        if insights:
+            st.markdown("**Key Matchup Insights**")
+            for text in insights:
+                st.markdown(f":material/insights: {text}")
+
+
 def scoreboard_card(board: dict | None, away: str, home: str) -> None:
     """Projected score + win probability per team, then the top exact scores as small chips.
 
@@ -599,3 +675,71 @@ def empty_fig(message: str, height: int = 300) -> go.Figure:
     fig.update_xaxes(visible=False)
     fig.update_yaxes(visible=False)
     return fig
+
+
+# ======================================================================================
+# What-If (game without one or more players)
+# ======================================================================================
+WHAT_IF_UNITS = {"pass_yds": "yds pase", "rush_reception_yds": "yds totales", "reception_yds": "yds rec",
+                 "rush_yds": "yds carrera"}
+
+
+def what_if_kpis(summary: dict, away: str, home: str) -> None:
+    """KPI cards: win probability of each side, projected (median) score and expected total, the
+    what-if value with its change versus the base scenario."""
+    b, w, d = summary["base"], summary["what_if"], summary["delta"]
+    c = st.columns(4)
+    c[0].metric(f"Win % {away}", f"{w['p_away']:.1%}", f"{d['p_away']:+.1%}", help=f"Base {b['p_away']:.1%}")
+    c[1].metric(f"Win % {home}", f"{w['p_home']:.1%}", f"{d['p_home']:+.1%}", help=f"Base {b['p_home']:.1%}")
+    c[2].metric("Marcador proyectado", f"{away} {w['away_points']:.0f} – {w['home_points']:.0f} {home}",
+                f"Base {b['away_points']:.0f} – {b['home_points']:.0f}", delta_color="off",
+                help="Mediana de los puntos simulados de cada equipo")
+    c[3].metric("Total esperado", f"{w['total']:.1f}", f"{d['total']:+.1f}", delta_color="off",
+                help=f"Media de puntos combinados · Base {b['total']:.1f}")
+
+
+def what_if_display(impact: pd.DataFrame) -> pd.DataFrame:
+    """The impact table (``game_sim.what_if_impact``) as display columns."""
+    cols = ["Jugador", "Target share", "Carry share", "Base (media / mediana)", "Sin jugador(es) (media / mediana)",
+            "Δ yds", "Δ rec", "Δ TD", "Línea mercado", "P(Over) base", "P(Over) What-If", "Fair odds What-If",
+            "Mercado sin vig"]
+    if impact is None or impact.empty:
+        return pd.DataFrame(columns=cols)
+    unit = impact["yds_stat"].map(WHAT_IF_UNITS).fillna("yds")
+    out = pd.DataFrame({
+        "Jugador": impact["player_name"] + " (" + impact["position"] + ", " + impact["team"] + ")"
+                   + np.where(impact["status"] == "OUT", " · OUT", ""),
+        "Target share": [f"{a:.1%} → {b:.1%}" for a, b in zip(impact["target_share_base"], impact["target_share_wi"])],
+        "Carry share": [f"{a:.1%} → {b:.1%}" for a, b in zip(impact["carry_share_base"], impact["carry_share_wi"])],
+        "Base (media / mediana)": [f"{m:.1f} / {md:.0f} {u}" for m, md, u in zip(impact["base_mean"], impact["base_median"], unit)],
+        "Sin jugador(es) (media / mediana)": [f"{m:.1f} / {md:.0f} {u}" for m, md, u in
+                                              zip(impact["wi_mean"], impact["wi_median"], unit)],
+        "Δ yds": impact["delta_yds"].astype(float),
+        "Δ rec": impact["delta_rec"].astype(float),
+        "Δ TD": impact["delta_td"].astype(float),
+        "Línea mercado": [f"{ln:g} {WHAT_IF_UNITS.get(s, s)}" if pd.notna(ln) else "—"
+                          for ln, s in zip(impact["line"], impact["line_stat"])],
+        "P(Over) base": impact["p_over_base"].astype(float),
+        "P(Over) What-If": impact["p_over_wi"].astype(float),
+        "Fair odds What-If": [fmt_american(v) for v in impact["fair_odds_wi"]],
+        "Mercado sin vig": impact["market_prob"].astype(float),
+    })
+    return out[cols]
+
+
+def _delta_color(v) -> str:
+    if v is None or pd.isna(v) or abs(float(v)) < 0.05:
+        return ""
+    return f"color: {GOOD}; font-weight: 600" if v > 0 else f"color: {BAD}; font-weight: 600"
+
+
+def what_if_impact_table(impact: pd.DataFrame, key: str = "wi_impact") -> None:
+    """Top winners & losers: every active player sorted by the absolute yards change; deltas in green
+    (gain) or red (loss), always with their sign."""
+    df = what_if_display(impact)
+    pct = lambda v: "—" if pd.isna(v) else f"{v:.1%}"  # noqa: E731
+    styler = (df.style.format({"Δ yds": "{:+.1f} yds", "Δ rec": "{:+.2f}", "Δ TD": "{:+.2f}", "P(Over) base": pct,
+                               "P(Over) What-If": pct, "Mercado sin vig": pct})
+              .map(_delta_color, subset=["Δ yds", "Δ rec", "Δ TD"]))
+    st.dataframe(styler, hide_index=True, width="stretch", key=key, alt="Impacto por jugador del escenario What-If",
+                 height=min(38 + 35 * len(df), 560))

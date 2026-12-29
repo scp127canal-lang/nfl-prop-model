@@ -71,6 +71,15 @@ the other efficiency changes: ``catch_rate x f^0.4``, ``ypr x f^0.6``), so the Q
 yards (the sum over his receivers) carry the overall pass defense; RB / QB rushing scale yards
 per carry. Missing table -> no adjustment.
 
+Scheme matchup (``defense_scheme`` / ``player_scheme``, ``scheme_matchup`` flag): the opposing defense's
+shrunk sack-or-QB-hit rate over its last 6 games scales the starting QB's pressure rate, and his own
+pressured / clean yards per dropback turn that into a passing-efficiency factor; WR / TE also get the
+interaction of their short / deep target mix with the defense's short / deep YPA allowed (the defense's
+overall level cancels out). Per player the product is clipped to [0.93, 1.07] and applied to catch rate /
+yards per reception after the depth overrides, so it never changes volume or team points. Blitz,
+participation pressure and man / zone rates are stored but not used: nflverse has no 2026 participation.
+``SimResult.scheme`` holds the context per offense (also when the flag is off).
+
 ``simulate_game(game_id, usage_overrides=None)`` returns a ``SimResult`` holding the full trial
 arrays, so any line (Over X.5, alt X+) is priced with ``prob_over`` / ``prob_at_least``.
 
@@ -125,6 +134,16 @@ PRIOR = {  # position priors for shrinkage: (value, pseudo-count)
     "int_rate": (0.0225, 200),
 }
 OTHER_PARAMS = {"catch_rate": 0.65, "ypr": 10.0}
+# Availability (``MODEL_ADJUSTMENTS["availability"]``): share of listed-active RB / WR / TE who logged an
+# offensive snap, 2022-25 (the same in 2026 weeks 1-13): Questionable 0.68, back from 1+ missed team
+# games 0.55, recent snap share <= 15% 0.73 (everybody else 0.90, left certain). In each trial an uncertain
+# player sits with 1 - p and his targets / carries go to his position group; his own lines are read
+# conditional on playing (books void a prop when the player is out), see ``SimResult.sample``.
+PLAY_PROB_QUESTIONABLE = 0.68
+PLAY_PROB_RETURNING = 0.55
+PLAY_PROB_LOW_SNAPS = 0.73
+LOW_SNAP_SHARE = 0.15
+AVAILABILITY_POSITIONS = ("RB", "FB")
 ROSTER_ONLY_RESIDUAL_FRACTION = 0.8   # roster-only backups share at most 80% of the unassigned volume
 ROSTER_ONLY_MIN_ROOM = 0.04           # ... but always at least this much per team (never a hard zero)
 BACKUP_QB_EFFICIENCY = 0.85           # yards-per-attempt multiplier for a non-QB1 starter
@@ -213,6 +232,15 @@ MARKET_STATS = {
 }
 DVP_TABLE = "defense_vs_position"     # built by src.features.team_ratings.build_defense_vs_position
 DVP_FACTOR_BOUNDS = (_tr.DVP_MIN_FACTOR, _tr.DVP_MAX_FACTOR)
+# Scheme matchup (``defense_scheme`` / ``player_scheme``): see :func:`scheme_factors`
+SCHEME_TABLE = _tr.SCHEME_TABLE
+PLAYER_SCHEME_TABLE = "player_scheme"   # built by src.features.player_usage.build_player_scheme
+SCHEME_FACTOR_BOUNDS = (0.93, 1.07)
+SCHEME_MIN_DEF_GAMES = 3                # fewer defensive games in the window -> no adjustment for that offense
+SCHEME_QB_SHRINK = {"rate": 150.0, "pressured": 60.0, "clean": 200.0}   # pseudo dropbacks
+SCHEME_REC_SHRINK = {"short": 40.0, "deep": 15.0, "mix": 20.0}         # pseudo targets
+SCHEME_DEPTH_POSITIONS = ("WR", "TE")
+SCHEME_MAX_PRESSURE_RATE = 0.6
 
 
 # ======================================================================================
@@ -571,7 +599,8 @@ def load_players(con: duckdb.DuckDBPyConnection, game_id: str, calibration: Mapp
     opt = {"qual_games": "NULL::INTEGER", "target_share_prior": "NULL::DOUBLE", "carry_share_prior": "NULL::DOUBLE",
            "snap_share_expected": "NULL::DOUBLE", "roster_only": "FALSE", "roster_status": "NULL::VARCHAR",
            "depth_rank": "NULL::DOUBLE", "target_share_ewm3": "NULL::DOUBLE", "target_share_ewm5": "NULL::DOUBLE",
-           "carry_share_ewm3": "NULL::DOUBLE", "carry_share_ewm5": "NULL::DOUBLE", "roster_valid": "TRUE"}
+           "carry_share_ewm3": "NULL::DOUBLE", "carry_share_ewm5": "NULL::DOUBLE", "roster_valid": "TRUE",
+           "missed_team_games": "NULL::DOUBLE"}
     extra = ", ".join(f"{c if c in have else d} AS {c}" for c, d in opt.items())
     pf = player_feature_rows(con, game_id, f"""
         gsis_id, player_name, team, position, game_date, is_out, injury_status,
@@ -621,6 +650,7 @@ def load_players(con: duckdb.DuckDBPyConnection, game_id: str, calibration: Mapp
     # roster_valid (player_usage) = not out and still on the team; depth overrides may re-activate
     df["roster_valid"] = df["roster_valid"].fillna(True).astype(bool)
     df["active"] = ~df["is_out"].fillna(False).astype(bool)
+    df["play_prob"] = play_probability(df)
     # One starting QB per team: the healthy QB highest on the depth chart, then by recent snaps.
     df["is_starting_qb"] = False
     for team, g in df[(df["position"] == "QB") & df["active"]].groupby("team"):
@@ -657,6 +687,45 @@ def load_players(con: duckdb.DuckDBPyConnection, game_id: str, calibration: Mapp
                 df.loc[nq, col] = concentrate_shares(df.loc[nq, col].to_numpy(float), gamma, df.loc[nq, col].sum())
     return df.drop(columns=["tgt", "rec", "rec_yds", "car", "rush_yds", "att", "ints", "qb_starts"]
                    ).reset_index(drop=True)
+
+
+def play_probability(df: pd.DataFrame) -> np.ndarray:
+    """Pre-game probability that each player takes an offensive snap given he is listed active
+    (see :data:`PLAY_PROB_QUESTIONABLE`); QBs and established healthy players are certain (1.0)."""
+    n = len(df)
+    col = lambda c, d: df[c] if c in df else pd.Series(d, index=df.index)  # noqa: E731
+    p = np.ones(n)
+    skill = col("position", "").isin(list(AVAILABILITY_POSITIONS)).to_numpy()
+    q = col("injury_status", None).astype("object").eq("Questionable").to_numpy()
+    back = pd.to_numeric(col("missed_team_games", np.nan), errors="coerce").fillna(0).to_numpy() >= 1
+    low = (pd.to_numeric(df["snap_share_ewm5"], errors="coerce").fillna(0).to_numpy() <= LOW_SNAP_SHARE
+           if "snap_share_ewm5" in df else np.zeros(n, bool))      # no recent snaps (NaN) counts as low
+    for m, v in ((q, PLAY_PROB_QUESTIONABLE), (back, PLAY_PROB_RETURNING), (low, PLAY_PROB_LOW_SNAPS)):
+        p = np.where(skill & m, np.minimum(p, v), p)
+    return p
+
+
+def availability_weights(weights: np.ndarray, avail: np.ndarray, groups: Sequence[str]) -> np.ndarray:
+    """(trials x players+other) allocation weights with each trial's sitting players (``avail`` False,
+    trials x players) zeroed and their weight handed to the available players of the same ``groups``
+    label in proportion to weight; with nobody left in the group it goes to everyone (``_allocate``
+    renormalises). Every trial's total weight is unchanged."""
+    w = np.array(weights, float, copy=True)
+    P = avail.shape[1]
+    for g in set(groups):
+        idx = [j for j in range(P) if groups[j] == g]
+        sub = w[:, idx]
+        lost = (sub * ~avail[:, idx]).sum(axis=1)
+        sub = sub * avail[:, idx]
+        keep = sub.sum(axis=1)
+        ok = (keep > 0) & (lost > 0)
+        sub[ok] *= (1 + lost[ok] / keep[ok])[:, None]
+        w[:, idx] = sub
+        rest = (lost > 0) & ~ok
+        if rest.any():
+            tot = w[rest].sum(axis=1, keepdims=True)
+            w[rest] *= np.where(tot > 0, (tot + lost[rest, None]) / np.where(tot > 0, tot, 1), 1)
+    return w
 
 
 def _qb_order(qbs: pd.DataFrame) -> pd.DataFrame:
@@ -772,6 +841,73 @@ def team_qb1(df: pd.DataFrame, team: str) -> str | None:
                ["gsis_id"].iloc[0])
 
 
+EMERGENCY_QB_PREFIX = "EMERGENCY_QB_"
+HARD_OUT_LABELS = ("IR", "Suspended", "PUP")   # never an emergency starter while another QB exists
+
+
+def _norm(name: Any) -> str:
+    from src.utils.entity_resolution import normalize_name   # local: keeps game_sim import-light
+    return normalize_name(str(name or ""))
+
+
+def _inject_replacement_qb(df: pd.DataFrame, team: str, name: str) -> pd.DataFrame:
+    """A QB row for ``team`` with no history: the slate's average QB rates (league-average
+    stand-in), no usage history (so :func:`_set_starting_qb` gives him the starter carry prior)."""
+    qbs = df[df["position"] == "QB"]
+    template = (qbs if len(qbs) else df).iloc[[0]].copy()
+    for c in template.columns:
+        if c in ("gsis_id", "player_name", "team", "position"):
+            continue
+        if pd.api.types.is_bool_dtype(df[c]):
+            template[c] = False
+        elif pd.api.types.is_numeric_dtype(df[c]):
+            template[c] = float(pd.to_numeric(qbs[c], errors="coerce").median()) if len(qbs) else 0.0
+    zero = [c for c in template.columns if c.startswith(("target_share", "carry_share", "snap_share", "qual_games",
+                                                         "prior_games", "missed_team_games"))]
+    template[zero] = 0.0
+    template[["gsis_id", "player_name", "team", "position"]] = [f"{EMERGENCY_QB_PREFIX}{team}", name, team, "QB"]
+    for c in ("depth_rank", "days_since_last_game"):
+        if c in template:
+            template[c] = np.nan
+    for c in ("injury_status", "live_status"):
+        if c in template:
+            template[c] = None
+    template["active"], template["is_out"], template["is_starting_qb"] = False, False, False
+    if "roster_only" in template:
+        template["roster_only"] = True
+    template.index = [int(df.index.max()) + 1 if len(df) else 0]   # existing row labels stay valid
+    return pd.concat([df, template])
+
+
+def emergency_qb(df: pd.DataFrame, team: str, live_qbs: Sequence[str] | None = None,
+                 avoid: set[str] | frozenset[str] = frozenset()) -> tuple[pd.DataFrame, str | None, str]:
+    """Hard rule: no team plays without a QB. When the normal promotion found nobody, pick
+    (a) a QB on the team's official active roster (``live_qbs``: ESPN names), from this game's
+    rows if he has one (even if listed out by the pipeline), else injected with average QB rates;
+    (b) the team's most recent QB in ``player_features`` (players on IR / suspended last);
+    (c) an injected replacement-level QB. Players in ``avoid`` (made inactive explicitly) are
+    used only when no other QB qualifies. Returns ``(df, gsis_id, source)``."""
+    q = df[(df["team"] == team) & (df["position"] == "QB")]
+    live = {_norm(n): n for n in (live_qbs or [])}
+    if live:
+        hit = q[q["player_name"].map(_norm).isin(set(live))]
+        hit = hit[~hit["gsis_id"].isin(avoid)] if (~hit["gsis_id"].isin(avoid)).any() else hit
+        if len(hit):
+            return df, str(_qb_order(hit)["gsis_id"].iloc[0]), "roster ESPN"
+        name = next(iter(live.values()))
+        df = _inject_replacement_qb(df, team, name)
+        return df, f"{EMERGENCY_QB_PREFIX}{team}", "roster ESPN (sin historial: parámetros QB promedio)"
+    if len(q):
+        hard = q.get("injury_status", pd.Series(None, index=q.index)).isin(HARD_OUT_LABELS)
+        days = pd.to_numeric(q.get("days_since_last_game", pd.Series(np.nan, index=q.index)), errors="coerce")
+        order = q.assign(_a=q["gsis_id"].isin(avoid).astype(int), _h=hard.astype(int), _d=days.fillna(1e9),
+                         _s=q["snap_share_ewm5"].fillna(0.0)).sort_values(["_a", "_h", "_d", "_s"],
+                                                                         ascending=[True, True, True, False])
+        return df, str(order["gsis_id"].iloc[0]), "QB más reciente del equipo"
+    df = _inject_replacement_qb(df, team, f"{team} Replacement QB")
+    return df, f"{EMERGENCY_QB_PREFIX}{team}", "reemplazo genérico (parámetros QB promedio)"
+
+
 def _set_starting_qb(df: pd.DataFrame, team: str, qb: str, fixed: dict[tuple[str, str], set[str]]) -> None:
     m = (df["team"] == team) & (df["position"] == "QB")
     old = df.index[m & df["is_starting_qb"]]
@@ -854,6 +990,8 @@ def apply_usage_overrides(players: pd.DataFrame, overrides: Mapping[str, Mapping
 
     # 2) re-activated (listed-out) players come back at their pre-injury usage
     for i, ov in player_ov.items():
+        if ov.get("active") is True and "play_prob" in df:
+            df.at[i, "play_prob"] = 1.0           # the user says he plays
         if ov.get("active") is True and not df.at[i, "active"]:
             team = df.at[i, "team"]
             df.at[i, "active"] = True
@@ -884,6 +1022,11 @@ def apply_usage_overrides(players: pd.DataFrame, overrides: Mapping[str, Mapping
             pool = pool[~pool.index.isin([i for i, o in player_ov.items() if o.get("active") is False])]
             if len(pool):
                 qb = str(_qb_order(pool)["gsis_id"].iloc[0])
+        if qb is None and not has_starter:          # never 0 QBs: emergency fallback
+            avoid = {str(df.at[i, "gsis_id"]) for i, o in player_ov.items() if o.get("active") is False}
+            df, qb, source = emergency_qb(df, team, tov.get("live_qbs"), avoid)
+            adjustments[team]["emergency_qb"] = source
+            logger.warning("%s had no active QB: %s starts (%s)", team, qb, source)
         if qb is not None:
             current = df.loc[(df["team"] == team) & df["is_starting_qb"] & df["active"], "gsis_id"].tolist()
             if current != [qb]:
@@ -1030,10 +1173,12 @@ def apply_defense_vs_position(players: pd.DataFrame, factors: Mapping[str, Mappi
 
 def depth_overrides(players: pd.DataFrame, inactive: Sequence[str] = (), reactivate: Sequence[str] = (),
                     starting_qbs: Mapping[str, str] | None = None, qb_efficiency: float = BACKUP_QB_EFFICIENCY,
-                    qb_attempt_share: float = 1.0) -> dict[str, dict[str, Any]]:
+                    qb_attempt_share: float = 1.0, live_qbs: Mapping[str, Sequence[str]] | None = None
+                    ) -> dict[str, dict[str, Any]]:
     """Dashboard depth spec (global lists of gsis_ids, team -> QB) -> overrides for one game.
 
-    Ids that are not in this game are ignored, so one spec can be applied to every game."""
+    Ids that are not in this game are ignored, so one spec can be applied to every game.
+    ``live_qbs`` (team -> QB names on the official active roster) feeds the emergency QB rule."""
     ids = set(players["gsis_id"])
     ov: dict[str, dict[str, Any]] = {}
     for pid in reactivate:
@@ -1048,6 +1193,9 @@ def depth_overrides(players: pd.DataFrame, inactive: Sequence[str] = (), reactiv
         if team in teams and qb in qbs and qb not in set(inactive):
             ov[team] = {"starting_qb": qb, "qb_efficiency": float(qb_efficiency),
                         "qb_attempt_share": float(qb_attempt_share)}
+    for team, names in (live_qbs or {}).items():
+        if team in teams:
+            ov.setdefault(team, {})["live_qbs"] = list(names)
     for team in teams:      # efficiency factor also applies to auto-promoted backups
         ov.setdefault(team, {}).setdefault("qb_efficiency", float(qb_efficiency))
         ov[team].setdefault("qb_attempt_share", float(qb_attempt_share))
@@ -1137,27 +1285,52 @@ class SimResult:
     teams: dict[str, dict[str, np.ndarray]]
     inputs: dict[str, TeamParams] = field(default_factory=dict)
     adjustments: dict[str, dict[str, Any]] = field(default_factory=dict)
+    scheme: dict[str, dict[str, Any]] = field(default_factory=dict)   # offense -> scheme matchup context
+    # gsis_id -> per-trial "he plays" mask of the players whose availability is uncertain (the
+    # ``availability`` block); everybody else plays in every trial. Box scores are per trial (a player
+    # who sits records nothing), prop lines are conditional on playing (:meth:`sample`).
+    available: dict[str, np.ndarray] = field(default_factory=dict)
 
-    def get(self, gsis_id: str, stat: str) -> np.ndarray:
+    def raw(self, gsis_id: str, stat: str) -> np.ndarray:
+        """Per-trial values (length ``n_trials``, zeros in the trials he sits): sums, parlays, box scores."""
         if gsis_id not in self.stats:
             raise KeyError(f"{gsis_id} not simulated in {self.game_id}")
         if stat not in self.stats[gsis_id]:
             raise KeyError(f"stat {stat!r} not available for {gsis_id}; have {sorted(self.stats[gsis_id])}")
         return self.stats[gsis_id][stat]
 
-    def _p(self, hits: int, smooth: bool) -> float:
-        return (hits + 0.5) / (self.n_trials + 1.0) if smooth else hits / self.n_trials
+    def play_mask(self, gsis_id: str) -> np.ndarray | None:
+        m = self.available.get(gsis_id)
+        return None if m is None or not m.any() or m.all() else m
+
+    def sample(self, gsis_id: str, stat: str) -> np.ndarray:
+        """The player's distribution *given that he plays* (what a prop settles on): his trials when
+        his availability is uncertain, all trials otherwise."""
+        x = self.raw(gsis_id, stat)
+        m = self.play_mask(gsis_id)
+        return x if m is None else x[m]
+
+    def get(self, gsis_id: str, stat: str) -> np.ndarray:
+        """Alias of :meth:`sample` (prop pricing, histograms, percentiles)."""
+        return self.sample(gsis_id, stat)
+
+    def _p(self, hits: int, smooth: bool, n: int | None = None) -> float:
+        n = self.n_trials if n is None else n
+        return (hits + 0.5) / (n + 1.0) if smooth else hits / max(n, 1)
 
     def prob_over(self, gsis_id: str, stat: str, line: float, smooth: bool = True) -> float:
         """P(stat > line). With ``smooth`` (default) the result is strictly inside (0, 1)."""
-        return self._p(int((self.get(gsis_id, stat) > line).sum()), smooth)
+        x = self.get(gsis_id, stat)
+        return self._p(int((x > line).sum()), smooth, len(x))
 
     def prob_under(self, gsis_id: str, stat: str, line: float, smooth: bool = True) -> float:
-        return self._p(int((self.get(gsis_id, stat) < line).sum()), smooth)
+        x = self.get(gsis_id, stat)
+        return self._p(int((x < line).sum()), smooth, len(x))
 
     def prob_at_least(self, gsis_id: str, stat: str, k: int, smooth: bool = True) -> float:
         """Alt 'X+' lines: P(stat >= k)."""
-        return self._p(int((self.get(gsis_id, stat) >= k).sum()), smooth)
+        x = self.get(gsis_id, stat)
+        return self._p(int((x >= k).sum()), smooth, len(x))
 
     def price_market(self, market_key: str, gsis_id: str, line: float | None = None, side: str = "over") -> float:
         stat = MARKET_STATS[market_key]
@@ -1322,6 +1495,7 @@ def simulate(players: pd.DataFrame, team_params: Mapping[str, TeamParams], n_tri
     team_out: dict[str, dict[str, np.ndarray]] = {}
     td_counts: list[np.ndarray] = []   # per-player total TDs (both teams, incl. 'other') for first-TD draw
     td_owner: list[str | None] = []
+    available: dict[str, np.ndarray] = {}   # uncertain players (availability block): plays in this trial
     for t, p in team_params.items():
         o = teams[1 - teams.index(t)]
         margin_resid = (pts[t] - pts[o]) - (p.pred_points - team_params[o].pred_points)
@@ -1354,12 +1528,25 @@ def simulate(players: pd.DataFrame, team_params: Mapping[str, TeamParams], n_tri
         if rb1 is not None:
             qbs = [j for j in range(P) if positions[j] == "QB"]
             c_weights = apply_game_script(c_weights, rb1, game_script_multiplier(pts[t] - pts[o]), fixed=qbs)
+        t_weights = np.broadcast_to(t_shares, (T, P + 1))
+        if adj["availability"] and "play_prob" in roster:
+            pp = roster["play_prob"].fillna(1.0).to_numpy(float)
+            for j in np.flatnonzero(pp < 1.0):
+                available[roster.at[j, "gsis_id"]] = rng.random(T) < pp[j]
+            if available:
+                avail = np.ones((T, P), bool)
+                for j in range(P):
+                    if roster.at[j, "gsis_id"] in available:
+                        avail[:, j] = available[roster.at[j, "gsis_id"]]
+                groups = ["RB" if x == "FB" else x for x in positions[:P]]
+                t_weights = availability_weights(t_weights, avail, groups)
+                c_weights = availability_weights(c_weights, avail, groups)
         if allocation == "constrained":
             team_targets = rng.binomial(attempts, p.target_rate)
-            targets = _allocate(rng, team_targets, rng.gamma(kt, 1.0 / kt, (T, P + 1)) * t_shares)
+            targets = _allocate(rng, team_targets, rng.gamma(kt, 1.0 / kt, (T, P + 1)) * t_weights)
             carries = _allocate(rng, team_carries, rng.gamma(kc, 1.0 / kc, (T, P + 1)) * c_weights)
         else:
-            targets = np.stack([_nb(rng, t_shares[j] * target_mean, kt[j]) for j in range(P + 1)], axis=1)
+            targets = np.stack([_nb(rng, t_weights[:, j] * target_mean, kt[j]) for j in range(P + 1)], axis=1)
             carries = np.stack([_nb(rng, c_weights[:, j] * team_carries, kc[j]) for j in range(P + 1)], axis=1)
         receptions = np.zeros_like(targets)
         rec_yds = np.zeros((T, P + 1))
@@ -1453,7 +1640,7 @@ def simulate(players: pd.DataFrame, team_params: Mapping[str, TeamParams], n_tri
         if pid is not None:
             stats[pid]["first_td"] = ((first_idx == j) & (total > 0)).astype(int)
     return SimResult(game_id=game_id, n_trials=T, players=players.reset_index(drop=True), stats=stats,
-                     teams=team_out, inputs=dict(team_params))
+                     teams=team_out, inputs=dict(team_params), available=available)
 
 
 def _rz_factor(rz: np.ndarray, share: np.ndarray) -> np.ndarray:
@@ -1469,6 +1656,148 @@ def _rz_factor(rz: np.ndarray, share: np.ndarray) -> np.ndarray:
 # Public entry point
 # ======================================================================================
 _MODEL_CACHE: dict[tuple[str, str, str], GameModel] = {}
+
+
+def scheme_context(con: duckdb.DuckDBPyConnection, game_id: str, ids: Sequence[str], gdate: Any
+                   ) -> dict[str, Any]:
+    """Inputs of the scheme matchup: ``{"defense": {offense: opposing defense's defense_scheme row},
+    "profiles": player_scheme rows (latest strictly before ``gdate``) indexed by gsis_id}``.
+    Missing tables -> empty parts (no adjustment)."""
+    out: dict[str, Any] = {"defense": {}, "profiles": pd.DataFrame()}
+    have = {r[0] for r in con.execute("SELECT table_name FROM information_schema.tables").fetchall()}
+    if SCHEME_TABLE in have:
+        df = con.execute(f"""SELECT d.*, s.home_team, s.away_team FROM {SCHEME_TABLE} d
+                             JOIN schedules s USING (game_id) WHERE d.game_id = ?""", [game_id]).df()
+        for r in df.to_dict("records"):
+            offense = r["away_team"] if r["team"] == r["home_team"] else r["home_team"]
+            out["defense"][offense] = r
+    if PLAYER_SCHEME_TABLE in have and len(ids):
+        out["profiles"] = con.execute(f"""
+            SELECT * FROM {PLAYER_SCHEME_TABLE} WHERE gsis_id IN ({','.join('?' * len(ids))}) AND game_date < ?
+            QUALIFY ROW_NUMBER() OVER (PARTITION BY gsis_id ORDER BY game_date DESC, game_id DESC) = 1""",
+            list(ids) + [pd.to_datetime(gdate).date()]).df().set_index("gsis_id")
+    return out
+
+
+def _num(x: Any, default: float = 0.0) -> float:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return default
+    return default if not np.isfinite(v) else v
+
+
+def qb_pressure_profile(profile: Mapping[str, Any] | None, d: Mapping[str, Any]) -> dict[str, float]:
+    """Starting QB's shrunk hit / sack rate and passing yards per dropback with and without pressure,
+    toward the league values of the defense row ``d`` (point-in-time)."""
+    k = SCHEME_QB_SHRINK
+    lg_rate, yp0, yc0 = (_num(d.get(c), np.nan) for c in ("league_hit_sack_rate", "league_pressured_ypd",
+                                                          "league_clean_ypd"))
+    pr = profile or {}
+    n, pn = _num(pr.get("db_n")), _num(pr.get("press_n"))
+    blitz_n = _num(pr.get("blitz_n"))
+    return {"dropbacks": n, "hit_sack_rate": (pn + k["rate"] * lg_rate) / (n + k["rate"]),
+            "pressured_ypd": (_num(pr.get("press_yds")) + k["pressured"] * yp0) / (pn + k["pressured"]),
+            "clean_ypd": (_num(pr.get("clean_yds")) + k["clean"] * yc0) / (n - pn + k["clean"]),
+            "pressured_epa": _num(pr.get("press_epa")) / pn if pn else np.nan,
+            "clean_epa": _num(pr.get("clean_epa")) / (n - pn) if n - pn > 0 else np.nan,
+            "blitz_dropbacks": blitz_n,
+            "blitz_ypd": _num(pr.get("blitz_yds")) / blitz_n if blitz_n else np.nan,
+            "blitz_epa": _num(pr.get("blitz_epa")) / blitz_n if blitz_n else np.nan}
+
+
+def qb_pressure_factor(qb: Mapping[str, float], d: Mapping[str, Any]) -> float:
+    """Expected passing yards per dropback against this pass rush / his usual mix (unclipped).
+
+    His pressure rate scales with the defense's shrunk hit / sack rate relative to the league
+    (``p_new = p_qb x def / league``); yards come from his own pressured / clean splits, so a QB who
+    holds up under pressure loses less."""
+    lg, dr = _num(d.get("league_hit_sack_rate"), np.nan), _num(d.get("hit_sack_rate_shrunk"), np.nan)
+    p, yp, yc = qb["hit_sack_rate"], qb["pressured_ypd"], qb["clean_ypd"]
+    if not all(np.isfinite([lg, dr, p, yp, yc])) or lg <= 0:
+        return 1.0
+    p_new = float(np.clip(p * dr / lg, 0.0, SCHEME_MAX_PRESSURE_RATE))
+    base = p * yp + (1 - p) * yc
+    return float((p_new * yp + (1 - p_new) * yc) / base) if base > 0 else 1.0
+
+
+def receiver_depth_factor(profile: Mapping[str, Any] | None, d: Mapping[str, Any]) -> tuple[float, float]:
+    """(factor, deep target share) of a receiver vs this defense's short / deep yards per attempt allowed.
+
+    Only the interaction counts: the receiver's yards-per-target mix against the defense, divided by what a
+    league-average target mix gets against the same defense, so the defense's overall level (DvP's job)
+    cancels out and a deep threat gains only where the defense is weaker deep than short."""
+    k = SCHEME_REC_SHRINK
+    s0, d0 = _num(d.get("league_short_ypa"), np.nan), _num(d.get("league_deep_ypa"), np.nan)
+    rs, rd = _num(d.get("short_ypa_ratio"), np.nan), _num(d.get("deep_ypa_ratio"), np.nan)
+    m0 = _num(d.get("league_deep_share"), np.nan)
+    if not all(np.isfinite([s0, d0, rs, rd, m0])):
+        return 1.0, np.nan
+    pr = profile or {}
+    st_, dt_ = _num(pr.get("short_tgt")), _num(pr.get("deep_tgt"))
+    ys = (_num(pr.get("short_yds")) + k["short"] * s0) / (st_ + k["short"])
+    yd = (_num(pr.get("deep_yds")) + k["deep"] * d0) / (dt_ + k["deep"])
+    m = (dt_ + k["mix"] * m0) / (st_ + dt_ + k["mix"])
+    own = ((1 - m) * ys * rs + m * yd * rd) / ((1 - m) * ys + m * yd)
+    league = ((1 - m0) * s0 * rs + m0 * d0 * rd) / ((1 - m0) * s0 + m0 * d0)
+    return float(own / league), float(m)
+
+
+def scheme_factors(players: pd.DataFrame, context: Mapping[str, Any]) -> tuple[pd.DataFrame, dict[str, dict[str, Any]]]:
+    """Per-player scheme multiplier on receiving efficiency, and per-offense context for the UI.
+
+    ``factor`` = QB pressure factor (every receiver of the team, so the QB's passing yards move with it)
+    x depth factor (WR / TE), clipped to :data:`SCHEME_FACTOR_BOUNDS`. Offenses whose opposing defense
+    has fewer than ``SCHEME_MIN_DEF_GAMES`` games in the window get 1.0."""
+    lo, hi = SCHEME_FACTOR_BOUNDS
+    prof = context.get("profiles")
+    prof = prof if isinstance(prof, pd.DataFrame) else pd.DataFrame()
+
+    def profile(pid: str) -> dict[str, Any] | None:
+        return prof.loc[pid].to_dict() if pid in prof.index else None
+
+    rows, info = [], {}
+    for team, g in players.groupby("team", sort=False):
+        d = (context.get("defense") or {}).get(team)
+        usable = d is not None and _num(d.get("scheme_games")) >= SCHEME_MIN_DEF_GAMES
+        qb_rows = g[g["is_starting_qb"].astype(bool) & g["active"].astype(bool)]
+        qb_id = str(qb_rows["gsis_id"].iloc[0]) if len(qb_rows) else None
+        f_qb, qb = 1.0, {}
+        if usable:
+            qb = qb_pressure_profile(profile(qb_id) if qb_id else None, d)
+            f_qb = qb_pressure_factor(qb, d)
+        receivers = {}
+        for r in g.itertuples():
+            depth, deep_share = 1.0, np.nan
+            if usable and r.position in SCHEME_DEPTH_POSITIONS:
+                depth, deep_share = receiver_depth_factor(profile(r.gsis_id), d)
+            f = float(np.clip(f_qb * depth, lo, hi)) if usable and r.position != "QB" else 1.0
+            rows.append({"gsis_id": r.gsis_id, "team": team, "qb_pressure": f_qb, "depth": depth,
+                         "deep_share": deep_share, "factor": f})
+            if r.position in SCHEME_DEPTH_POSITIONS and usable:
+                receivers[r.gsis_id] = {"depth": depth, "deep_share": deep_share, "factor": f}
+        keys = ("blitz_rate", "league_blitz_rate", "pressure_rate", "league_pressure_rate", "pressure_source",
+                "hit_sack_rate", "hit_sack_rate_shrunk", "league_hit_sack_rate", "man_coverage_rate",
+                "zone_coverage_rate", "short_ypa_ratio", "deep_ypa_ratio", "scheme_games")
+        info[team] = {"defense": None if d is None else d["team"],
+                      **({k: d.get(k) for k in keys} if d is not None else {}),
+                      "usable": usable, "qb": qb_id, **{f"qb_{k}": v for k, v in qb.items()},
+                      "qb_pressure_factor": f_qb, "receivers": receivers}
+    return pd.DataFrame(rows, columns=["gsis_id", "team", "qb_pressure", "depth", "deep_share", "factor"]), info
+
+
+def apply_scheme_matchup(players: pd.DataFrame, factors: pd.DataFrame, skip: set[str] | None = None) -> pd.DataFrame:
+    """Scale catch rate / yards per reception by each player's scheme ``factor`` (copy), split like the
+    other efficiency changes (``catch_rate x f^0.4``, ``ypr x f^0.6``). ``skip``: explicit user overrides."""
+    df = players.copy()
+    if factors is None or factors.empty:
+        return df
+    lo, hi = SCHEME_FACTOR_BOUNDS
+    f = df["gsis_id"].map(factors.set_index("gsis_id")["factor"]).fillna(1.0).clip(lo, hi)
+    f[df["gsis_id"].isin(skip or set())] = 1.0
+    df["catch_rate"] = np.clip(df["catch_rate"] * f ** YPA_CATCH_EXPONENT, 0.3, 0.95)
+    df["ypr"] = np.clip(df["ypr"] * f ** (1 - YPA_CATCH_EXPONENT), 3.0, 25.0)
+    return df
 
 
 def _db_key(con: duckdb.DuckDBPyConnection) -> str:
@@ -1566,6 +1895,75 @@ def apply_qb_scrambles(players: pd.DataFrame, params: Mapping[str, TeamParams]) 
                 p.scramble_rate + SCRAMBLE_SHARE_SLOPE * (float(share) - MEAN_QB_CARRY_SHARE), 0.01, 0.15))
 
 
+@dataclass
+class PreparedGame:
+    """Everything :func:`simulate` needs for one game, after every adjustment (overrides, scheme,
+    weather, calibration): shared by the Monte Carlo simulator and ``snap_sim``'s play-by-play engine."""
+    game_id: str
+    players: pd.DataFrame
+    params: dict[str, TeamParams]
+    adjustments_flags: dict[str, bool]
+    adjustments: dict[str, dict[str, Any]]
+    scheme: dict[str, dict[str, Any]]
+
+
+def prepare_game(game_id: str, usage_overrides: Mapping[str, Mapping[str, Any]] | None = None, *,
+                 con: duckdb.DuckDBPyConnection | None = None, db_path: Path = DEFAULT_DB_PATH,
+                 model: GameModel | None = None, kind: str = "ridge", spread: float | None = None,
+                 total: float | None = None, depth: Mapping[str, Any] | None = None,
+                 weather: Mapping[str, Any] | None = None, calibration: Mapping[str, float] | None = None,
+                 adjustments: Mapping[str, bool] | None = None) -> PreparedGame:
+    """Inputs of :func:`simulate_game` (same arguments, see there) without the simulation itself."""
+    adj = resolve_adjustments(adjustments)
+    own = con is None
+    con = con or duckdb.connect(str(db_path), read_only=True)
+    try:
+        params, _ = game_inputs(con, game_id, model=model, kind=kind, spread=spread, total=total)
+        cal = STAT_CALIBRATION_FACTORS if calibration is None else calibration
+        players = load_players(con, game_id, cal)
+        dvp = defense_factors(con, game_id) if adj["defense_vs_position"] else {}
+        scheme_ctx = scheme_context(con, game_id, players["gsis_id"].tolist(), players["game_date"].iloc[0])
+    finally:
+        if own:
+            con.close()
+    players, dvp_applied = apply_defense_vs_position(players, dvp)
+    overrides: dict[str, dict[str, Any]] = {}
+    if depth is not None:
+        overrides = depth_overrides(players, **dict(depth))
+    for key, ov in (usage_overrides or {}).items():
+        overrides[key] = {**overrides.get(key, {}), **ov}
+    players, team_over = apply_usage_overrides(players, overrides, list(params), depth_adjust=depth is not None,
+                                               missing_starter_penalty=adj["missing_starter_penalty"])
+    adjustments = {t: ov.pop("_adjustments") for t, ov in team_over.items() if "_adjustments" in ov}
+    for team, ov in team_over.items():
+        p = params[team]
+        if "qb_attempt_share" in ov:
+            p.qb_attempt_share = float(ov["qb_attempt_share"])
+        if "points" in ov:
+            p.pred_points = float(ov["points"])
+        if "plays" in ov:
+            p.pred_plays = float(ov["plays"])
+        if "pass_rate" in ov:
+            p.pred_pass_rate = float(ov["pass_rate"])
+    # scheme matchup after the depth overrides, so it reads the QB who actually starts
+    sfac, scheme_info = scheme_factors(players, scheme_ctx)
+    for team in scheme_info:
+        scheme_info[team]["applied"] = bool(adj["scheme_matchup"]) and scheme_info[team]["usable"]
+    if adj["scheme_matchup"]:
+        explicit = {k for k, ov in (usage_overrides or {}).items() if {"catch_rate", "ypr"} & set(ov)}
+        players = apply_scheme_matchup(players, sfac, explicit)
+    weather = weather if adj["weather"] else None
+    players, wf = apply_weather(players, params, weather)
+    if weather:
+        for team in params:
+            adjustments.setdefault(team, {})["weather"] = {**wf, "summary": weather.get("summary")}
+    for team, eff in dvp_applied.items():
+        adjustments.setdefault(team, {})["dvp"] = eff
+    players = apply_calibration(players, params, cal)
+    apply_qb_scrambles(players, params)
+    return PreparedGame(game_id, players, params, adj, adjustments, scheme_info)
+
+
 def simulate_game(game_id: str, usage_overrides: Mapping[str, Mapping[str, Any]] | None = None, *,
                   n_trials: int = N_TRIALS, seed: int | None = None, con: duckdb.DuckDBPyConnection | None = None,
                   db_path: Path = DEFAULT_DB_PATH, model: GameModel | None = None, kind: str = "ridge",
@@ -1594,48 +1992,12 @@ def simulate_game(game_id: str, usage_overrides: Mapping[str, Mapping[str, Any]]
     user efficiency overrides still win. ``qb_long_carry_ewma`` acts when ``player_features`` is
     built, so it has no effect here.
     """
-    adj = resolve_adjustments(adjustments)
-    own = con is None
-    con = con or duckdb.connect(str(db_path), read_only=True)
-    try:
-        params, _ = game_inputs(con, game_id, model=model, kind=kind, spread=spread, total=total)
-        cal = STAT_CALIBRATION_FACTORS if calibration is None else calibration
-        players = load_players(con, game_id, cal)
-        dvp = defense_factors(con, game_id) if adj["defense_vs_position"] else {}
-    finally:
-        if own:
-            con.close()
-    players, dvp_applied = apply_defense_vs_position(players, dvp)
-    overrides: dict[str, dict[str, Any]] = {}
-    if depth is not None:
-        overrides = depth_overrides(players, **dict(depth))
-    for key, ov in (usage_overrides or {}).items():
-        overrides[key] = {**overrides.get(key, {}), **ov}
-    players, team_over = apply_usage_overrides(players, overrides, list(params), depth_adjust=depth is not None,
-                                               missing_starter_penalty=adj["missing_starter_penalty"])
-    adjustments = {t: ov.pop("_adjustments") for t, ov in team_over.items() if "_adjustments" in ov}
-    for team, ov in team_over.items():
-        p = params[team]
-        if "qb_attempt_share" in ov:
-            p.qb_attempt_share = float(ov["qb_attempt_share"])
-        if "points" in ov:
-            p.pred_points = float(ov["points"])
-        if "plays" in ov:
-            p.pred_plays = float(ov["plays"])
-        if "pass_rate" in ov:
-            p.pred_pass_rate = float(ov["pass_rate"])
-    weather = weather if adj["weather"] else None
-    players, wf = apply_weather(players, params, weather)
-    if weather:
-        for team in params:
-            adjustments.setdefault(team, {})["weather"] = {**wf, "summary": weather.get("summary")}
-    for team, eff in dvp_applied.items():
-        adjustments.setdefault(team, {})["dvp"] = eff
-    players = apply_calibration(players, params, cal)
-    apply_qb_scrambles(players, params)
-    res = simulate(players, params, n_trials=n_trials, seed=seed, game_id=game_id, allocation=allocation,
-                   td_alpha=td_alpha, adjustments=adj)
-    res.adjustments = adjustments
+    g = prepare_game(game_id, usage_overrides, con=con, db_path=db_path, model=model, kind=kind, spread=spread,
+                     total=total, depth=depth, weather=weather, calibration=calibration, adjustments=adjustments)
+    res = simulate(g.players, g.params, n_trials=n_trials, seed=seed, game_id=game_id, allocation=allocation,
+                   td_alpha=td_alpha, adjustments=g.adjustments_flags)
+    res.adjustments = g.adjustments
+    res.scheme = g.scheme
     return res
 
 
@@ -1657,6 +2019,145 @@ def evaluate_game_model(con: duckdb.DuckDBPyConnection, season: int, kind: str =
         errs_k.append(np.abs(test["points"] - test["implied_points"]))
     em, ek = pd.concat(errs_m), pd.concat(errs_k)
     return {"n": len(em), "model_points_mae": float(em.mean()), "market_points_mae": float(ek.mean())}
+
+
+# ======================================================================================
+# What-If: the same game without one or more players
+# ======================================================================================
+WHAT_IF_POSITIONS = ("QB", "RB", "WR", "TE")
+# headline stat of each position in the impact table (yards) and its usual market
+WHAT_IF_YARDS = {"QB": "pass_yds", "RB": "rush_reception_yds", "WR": "reception_yds", "TE": "reception_yds"}
+WHAT_IF_MARKET_STAT = {"QB": "pass_yds", "RB": "rush_yds", "WR": "reception_yds", "TE": "reception_yds"}
+
+
+def what_if_backup_qbs(players: pd.DataFrame, out_ids: Sequence[str]) -> dict[str, str]:
+    """team -> replacement QB for every team whose starting QB is in ``out_ids``: the next QB on the
+    depth chart (then snap share) who is not excluded, even if the feature pipeline lists him out
+    (a backup who has not played lately is exactly who starts when the QB1 sits)."""
+    out = {str(x) for x in out_ids}
+    reps: dict[str, str] = {}
+    starters = players[players["is_starting_qb"].astype(bool) & players["active"].astype(bool)]
+    for team, qb in zip(starters["team"], starters["gsis_id"]):
+        if str(qb) not in out:
+            continue
+        pool = players[(players["team"] == team) & (players["position"] == "QB") & ~players["gsis_id"].isin(out)]
+        if len(pool):
+            reps[str(team)] = str(_qb_order(pool)["gsis_id"].iloc[0])
+    return reps
+
+
+def what_if_depth(depth: Mapping[str, Any] | None, out_ids: Sequence[str],
+                  backup_qbs: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """The dashboard depth spec with ``out_ids`` also inactive (and no longer re-activated or picked
+    as starting QB). The What-If therefore runs through the exact path of a sidebar injury:
+    :func:`apply_usage_overrides` with ``active=False`` zeroes the player's snap / target / carry
+    share, hands his volume to active teammates (:func:`_redistribute`), promotes the backup QB when
+    the starter is out (``backup_qbs``, see :func:`what_if_backup_qbs`, names him explicitly so a
+    backup the pipeline lists out still starts) and applies the team QB / receiver efficiency
+    adjustments (a backup QB plays at ``BACKUP_QB_EFFICIENCY``). (The
+    :func:`~src.features.player_usage.apply_absence_rule` cleanup already shaped the usage features.)"""
+    d = dict(depth or {})
+    out = [str(x) for x in out_ids]
+    d["inactive"] = sorted(set(d.get("inactive", [])) | set(out))
+    d["reactivate"] = [x for x in d.get("reactivate", []) if x not in set(out)]
+    qbs = {t: q for t, q in dict(d.get("starting_qbs") or {}).items() if q not in set(out)}
+    for team, qb in (backup_qbs or {}).items():       # the replacement starts even if listed out
+        qbs.setdefault(team, qb)
+        d["inactive"] = [x for x in d["inactive"] if x != qbs[team]]
+        d["reactivate"] = sorted(set(d["reactivate"]) | {qbs[team]})
+    if "starting_qbs" in d or qbs:
+        d["starting_qbs"] = qbs
+    return d
+
+
+def simulate_what_if(game_id: str, out_ids: Sequence[str], *, depth: Mapping[str, Any] | None = None,
+                     n_trials: int = N_TRIALS, seed: int | None = 7, **kw: Any) -> tuple[SimResult, SimResult]:
+    """(base, what-if) simulations of ``game_id``: the base uses ``depth`` as given, the what-if the
+    same spec plus ``out_ids`` inactive (:func:`what_if_depth`). Both share ``seed`` (common random
+    numbers), so the deltas measure the absence rather than Monte Carlo noise."""
+    base = simulate_game(game_id, n_trials=n_trials, seed=seed, depth=dict(depth or {}), **kw)
+    spec = what_if_depth(depth, out_ids, what_if_backup_qbs(base.players, out_ids))
+    wi = simulate_game(game_id, n_trials=n_trials, seed=seed, depth=spec, **kw)
+    return base, wi
+
+
+def _stat(sim: SimResult, pid: str, stat: str) -> np.ndarray:
+    """A player's simulated stat; zeros when he does not play (inactive players are not simulated)."""
+    if pid in sim.stats and stat in sim.stats[pid]:
+        return sim.stats[pid][stat]
+    return np.zeros(sim.n_trials)
+
+
+def _tds(sim: SimResult, pid: str, position: str) -> np.ndarray:
+    t = _stat(sim, pid, "rush_tds") + _stat(sim, pid, "rec_tds")
+    return t + _stat(sim, pid, "pass_tds") if position == "QB" else t
+
+
+def what_if_game_summary(base: SimResult, wi: SimResult, away: str, home: str) -> dict[str, dict[str, float]]:
+    """Win probability, median score and mean total of both scenarios (+ deltas, what-if minus base)."""
+    out: dict[str, dict[str, float]] = {}
+    for name, sim in (("base", base), ("what_if", wi)):
+        a, h = sim.teams[away]["points"], sim.teams[home]["points"]
+        out[name] = {"p_away": float((a > h).mean() + 0.5 * (a == h).mean()),
+                     "p_home": float((h > a).mean() + 0.5 * (a == h).mean()),
+                     "away_points": float(np.median(a)), "home_points": float(np.median(h)),
+                     "away_mean": float(a.mean()), "home_mean": float(h.mean()), "total": float((a + h).mean())}
+    out["delta"] = {k: out["what_if"][k] - out["base"][k] for k in out["base"]}
+    return out
+
+
+def what_if_impact(base: SimResult, wi: SimResult, out_ids: Sequence[str] = (),
+                   lines: Mapping[str, Mapping[str, Any]] | None = None,
+                   positions: Sequence[str] = WHAT_IF_POSITIONS) -> pd.DataFrame:
+    """Per-player impact of the absences: base vs what-if shares, mean / median of the position's
+    headline yards (:data:`WHAT_IF_YARDS`), receptions and TDs, and the deltas (what-if minus base),
+    sorted by the largest absolute yards change. Players excluded in the what-if project 0.
+
+    ``lines`` (gsis_id -> {"stat", "line", optional "market_prob", "book"}) adds the model's
+    P(over) at that line in both scenarios and the what-if fair American odds."""
+    out_set = {str(x) for x in out_ids}
+    meta = base.players.set_index("gsis_id")
+    wmeta = wi.players.set_index("gsis_id")
+    ids = [pid for pid in base.players["gsis_id"]
+           if meta.at[pid, "position"] in positions and (pid in base.stats or pid in wi.stats)]
+    rows = []
+    for pid in ids:
+        pos = str(meta.at[pid, "position"])
+        ystat = WHAT_IF_YARDS[pos]
+        yb, yw = _stat(base, pid, ystat), _stat(wi, pid, ystat)
+        rb, rw = _stat(base, pid, "receptions"), _stat(wi, pid, "receptions")
+        tb, tw = _tds(base, pid, pos), _tds(wi, pid, pos)
+        row = {"gsis_id": pid, "player_name": str(meta.at[pid, "player_name"]), "position": pos,
+               "team": str(meta.at[pid, "team"]), "status": "OUT" if pid in out_set else "",
+               "target_share_base": float(meta.at[pid, "target_share"]),
+               "target_share_wi": float(wmeta.at[pid, "target_share"]) if pid in wmeta.index else 0.0,
+               "carry_share_base": float(meta.at[pid, "carry_share"]),
+               "carry_share_wi": float(wmeta.at[pid, "carry_share"]) if pid in wmeta.index else 0.0,
+               "yds_stat": ystat, "base_mean": float(yb.mean()), "base_median": float(np.median(yb)),
+               "wi_mean": float(yw.mean()), "wi_median": float(np.median(yw)),
+               "base_rec": float(rb.mean()), "wi_rec": float(rw.mean()),
+               "base_td": float(tb.mean()), "wi_td": float(tw.mean())}
+        if pid in out_set:
+            row.update(target_share_wi=0.0, carry_share_wi=0.0)
+        row["delta_yds"] = row["wi_mean"] - row["base_mean"]
+        row["delta_rec"] = row["wi_rec"] - row["base_rec"]
+        row["delta_td"] = row["wi_td"] - row["base_td"]
+        ln = (lines or {}).get(pid)
+        row.update(line=np.nan, line_stat=None, p_over_base=np.nan, p_over_wi=np.nan, fair_odds_wi=np.nan,
+                   market_prob=np.nan, line_book=None)
+        if ln and ln.get("line") is not None and np.isfinite(float(ln["line"])):
+            st_, line = str(ln["stat"]), float(ln["line"])
+            n = base.n_trials
+            pb = (float((_stat(base, pid, st_) > line).sum()) + 0.5) / (n + 1.0)
+            pw = (float((_stat(wi, pid, st_) > line).sum()) + 0.5) / (wi.n_trials + 1.0)
+            row.update(line=line, line_stat=st_, p_over_base=pb, p_over_wi=pw, fair_odds_wi=SimResult.fair_american(pw),
+                       market_prob=float(ln.get("market_prob", np.nan)), line_book=ln.get("book"))
+        rows.append(row)
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+    df["_abs"] = df["delta_yds"].abs()
+    return df.sort_values(["_abs", "delta_rec"], ascending=False).drop(columns="_abs").reset_index(drop=True)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

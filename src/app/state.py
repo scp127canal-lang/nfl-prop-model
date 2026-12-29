@@ -35,12 +35,14 @@ from src.evaluation import backtest as bt
 from src.evaluation import devig as dv
 from src.evaluation import journal as jr
 from src.evaluation import snapshot_clv as sc
+from src.features import player_usage as pu
 from src.ingestion import live_injuries as li
 from src.ingestion import odds_client as oc
 from src.ingestion import weather_client as wc
 from src.models import ev_calculator as evc
 from src.models import game_sim as gs
 from src.models import parlay as pl
+from src.models import snap_sim as ss
 from src.utils import entity_resolution as er
 from src.utils.secrets import get_secret
 
@@ -276,8 +278,14 @@ def staged_depth_spec(players: pd.DataFrame) -> dict[str, Any]:
 
 
 def applied_depth_spec() -> dict[str, Any]:
+    """The applied depth spec, plus the QBs of the official active rosters (``live_qbs``) when the
+    live rosters were read, so a team the filters leave without a QB starts one of them."""
     spec = st.session_state.get("depth_applied")
-    return spec if spec is not None else depth_spec([], [], {}, gs.BACKUP_QB_EFFICIENCY, 1.0)
+    spec = dict(spec) if spec is not None else depth_spec([], [], {}, gs.BACKUP_QB_EFFICIENCY, 1.0)
+    qbs = li.live_qbs(st.session_state.get("live_rosters"))
+    if qbs:
+        spec["live_qbs"] = qbs
+    return spec
 
 
 def manual_depth_ids(spec: dict[str, Any] | None) -> set[str]:
@@ -315,9 +323,48 @@ def merge_live_injuries(players: pd.DataFrame, injuries: pd.DataFrame | None) ->
     return p
 
 
+ROSTER_STATUS_LABEL = {"DEV": "Practice squad", "RES": "IR", "SUS": "Suspended", "INA": "Inactive"}
+
+
+def merge_live_rosters(players: pd.DataFrame, rosters: pd.DataFrame | None) -> pd.DataFrame:
+    """Apply the official ESPN rosters (``live_injuries.fetch_live_rosters``) to slate players: a
+    player of a team that was read who is not on its active roster (practice squad / IR /
+    suspended there, or not listed at all: ``"Fuera del roster actual"``) becomes an ``auto_out``,
+    so he is preloaded in the Inactive multiselect and the simulator hands his share to the active
+    teammates. Players already out keep their status."""
+    p = players.copy()
+    if p.empty or rosters is None or len(rosters) == 0:
+        return p
+    for c in ("live_status", "live_source"):
+        if c not in p:
+            p[c] = pd.Series([None] * len(p), index=p.index, dtype=object)
+    if "auto_out" not in p:
+        p["auto_out"] = False
+    idx = li.roster_index(rosters)
+    norm = p["player_name"].map(er.normalize_name)
+    labels = []
+    for team, n in zip(p["team"], norm):
+        if team not in idx["by_team"] or n in idx["by_team"][team]:
+            labels.append(None)
+        else:
+            labels.append(ROSTER_STATUS_LABEL.get(idx["status"].get((team, n)), pu.LIVE_OFF_LABEL))
+    lab = pd.Series(labels, index=p.index, dtype=object)
+    already = p["auto_out"].astype(bool) | p.get("is_out", pd.Series(False, index=p.index)).fillna(False).astype(bool)
+    hit = lab.notna() & ~already
+    p.loc[hit, "live_status"] = lab[hit]
+    p.loc[hit, "live_source"] = "ESPN roster"
+    p.loc[hit, "auto_out"] = True
+    p["default_out"] = p["default_out"].astype(bool) | hit
+    if "label" in p:
+        p.loc[hit, "label"] = p.loc[hit, "label"] + " · " + lab[hit] + " (ESPN)"
+    return p
+
+
 def slate_players(version: str) -> pd.DataFrame:
-    """Depth-panel players with the session's latest live injury designations merged in."""
-    return merge_live_injuries(cached_depth_players(version), st.session_state.get("live_injuries"))
+    """Depth-panel players with the session's latest live injury designations and official
+    rosters merged in."""
+    p = merge_live_injuries(cached_depth_players(version), st.session_state.get("live_injuries"))
+    return merge_live_rosters(p, st.session_state.get("live_rosters"))
 
 
 def refresh_live_injuries(force: bool = False, apply: bool = False) -> list[str]:
@@ -339,6 +386,16 @@ def refresh_live_injuries(force: bool = False, apply: bool = False) -> list[str]
         s["live_injuries_at"] = res["fetched_at"]
         s["live_injury_sources"] = list(res["sources"])
     s["live_injury_errors"] = list(res.get("errors") or [])
+    if force:
+        li.get_live_rosters.clear()
+    try:
+        ros = li.get_live_rosters()
+    except Exception as exc:  # noqa: BLE001 - optional data, never block the app
+        logger.exception("live rosters failed")
+        ros = {"rosters": None, "teams": [], "errors": [type(exc).__name__]}
+    if ros.get("teams"):
+        s["live_rosters"] = ros["rosters"]
+        s["live_rosters_at"] = ros.get("fetched_at")
     s["live_injuries_checked"] = True
     try:
         players = slate_players(db_version())
@@ -940,6 +997,176 @@ def explorer_games(con: duckdb.DuckDBPyConnection, include_past: bool = False,
     return df.reset_index(drop=True)
 
 
+# --------------------------------------------------------------------------------------
+# Matchup simulation card (Player Sim): starters side by side + automatic insights
+# --------------------------------------------------------------------------------------
+MATCHUP_ROLES = (("QB", "QB", None), ("RB1", "RB", "carry_share"), ("WR1", "WR", "target_share"),
+                 ("WR2", "WR", "target_share"), ("TE1", "TE", "target_share"))
+MATCHUP_COLUMNS = ["Rol", "Jugador", "Pase", "Carrera", "Rec", "TD pase", "TD"]
+
+
+def _mean(sim: gs.SimResult, pid: str, stat: str) -> float:
+    s = sim.stats.get(pid, {})
+    return float(np.mean(sim.sample(pid, stat))) if stat in s else 0.0     # given that he plays
+
+
+def matchup_starters(sim: gs.SimResult, team: str) -> pd.DataFrame:
+    """Active QB, RB1, WR1, WR2 and TE1 of ``team`` with their mean projections (yards and TDs).
+
+    QB = the simulated starter; the others rank the team's simulated players by carry / target share.
+    ``TD pase`` is the QB's passing TDs, ``TD`` the player's own rushing + receiving TDs."""
+    p = sim.players
+    p = p[(p["team"] == team) & p["active"].astype(bool) & p["gsis_id"].isin(list(sim.stats))]
+    rows, used = [], set()
+    for role, pos, share in MATCHUP_ROLES:
+        if share is None:
+            g = p[p["is_starting_qb"].astype(bool)]
+        else:
+            g = p[(p["position"] == pos) & ~p["gsis_id"].isin(used)].sort_values(share, ascending=False)
+        if g.empty:
+            continue
+        r = g.iloc[0]
+        pid = str(r["gsis_id"])
+        used.add(pid)
+        rows.append({"Rol": role, "Jugador": str(r["player_name"]), "Pase": _mean(sim, pid, "pass_yds"),
+                     "Carrera": _mean(sim, pid, "rush_yds"), "Rec": _mean(sim, pid, "reception_yds"),
+                     "TD pase": _mean(sim, pid, "pass_tds"),
+                     "TD": _mean(sim, pid, "rush_tds") + _mean(sim, pid, "rec_tds"), "gsis_id": pid})
+    return pd.DataFrame(rows, columns=MATCHUP_COLUMNS + ["gsis_id"])
+
+
+def _short(name: Any) -> str:
+    return str(name or "").strip() or "—"
+
+
+def _pct(x: Any) -> str:
+    return f"{100 * float(x):.1f}%"
+
+
+def _ok(*xs: Any) -> bool:
+    try:
+        return all(x is not None and np.isfinite(float(x)) for x in xs)
+    except (TypeError, ValueError):
+        return False
+
+
+def pressure_insight(sim: gs.SimResult, offense: str) -> tuple[float, str] | None:
+    """(score, text) on the opposing pass rush against ``offense``'s starting QB."""
+    s = sim.scheme.get(offense) or {}
+    if (not s.get("usable") or not _ok(s.get("hit_sack_rate"), s.get("league_hit_sack_rate"))
+            or float(s["league_hit_sack_rate"]) <= 0):
+        return None
+    names = sim.players.set_index("gsis_id")["player_name"]
+    qb = _short(names.get(s.get("qb"))) if s.get("qb") else f"el QB de {offense}"
+    f = float(s.get("qb_pressure_factor") or 1.0)
+    rel = float(s["hit_sack_rate"]) / float(s["league_hit_sack_rate"]) - 1
+    lado = "más" if rel >= 0 else "menos"
+    text = (f"**Presión:** la defensa de {s['defense']} llega al QB (sack o golpe) en {_pct(s['hit_sack_rate'])} de los "
+            f"dropbacks en sus últimos {int(s.get('scheme_games') or 0)} partidos ({abs(100 * rel):.0f}% {lado} que la "
+            f"liga, {_pct(s['league_hit_sack_rate'])}).")
+    if _ok(s.get("blitz_rate"), s.get("league_blitz_rate")):
+        text += f" Blitz (5+ rushers) {_pct(s['blitz_rate'])} vs {_pct(s['league_blitz_rate'])} de la liga."
+    if _ok(s.get("qb_pressured_ypd"), s.get("qb_clean_ypd")):
+        text += (f" {qb} promedia {float(s['qb_pressured_ypd']):.1f} yds por dropback bajo presión y "
+                 f"{float(s['qb_clean_ypd']):.1f} sin ella")
+        text += (f": su pase va x{f:.2f} por esquema." if s.get("applied")
+                 else f" (impacto estimado x{f:.2f}; el ajuste de esquema está apagado en el modelo).")
+    return 100 * abs(f - 1) + 10 * abs(rel), text
+
+
+def depth_insight(sim: gs.SimResult, offense: str) -> tuple[float, str] | None:
+    """(score, text) on the receiver whose short / deep profile fits the opposing defense best or worst."""
+    s = sim.scheme.get(offense) or {}
+    rec = s.get("receivers") or {}
+    active = set(sim.players.loc[sim.players["active"].astype(bool), "gsis_id"]) & set(sim.stats)
+    rec = {k: v for k, v in rec.items() if k in active and _ok(v.get("depth"), v.get("deep_share"))}
+    if not s.get("usable") or not rec or not _ok(s.get("deep_ypa_ratio"), s.get("short_ypa_ratio")):
+        return None
+    shares = sim.players.set_index("gsis_id")["target_share"]
+    top = sorted(rec, key=lambda k: float(shares.get(k, 0.0)), reverse=True)[:4]   # receivers who matter
+    pid = max(top, key=lambda k: abs(float(rec[k]["depth"]) - 1))
+    r = rec[pid]
+    name = _short(sim.players.set_index("gsis_id")["player_name"].get(pid))
+    deep, short = float(s["deep_ypa_ratio"]) - 1, float(s["short_ypa_ratio"]) - 1
+    verb = lambda x: f"{abs(100 * x):.0f}% {'más' if x >= 0 else 'menos'}"  # noqa: E731
+    text = (f"**Profundidad:** {s['defense']} permite {verb(deep)} yardas por intento que la liga en pases de "
+            f"{gs._tr.DEEP_AIR_YARDS}+ air yards y {verb(short)} en pases cortos. {name} recibe {_pct(r['deep_share'])} de sus "
+            f"targets en profundidad → x{float(r['depth']):.2f} en eficiencia")
+    text += "." if s.get("applied") else " (estimado; ajuste de esquema apagado)."
+    return 100 * abs(float(r["depth"]) - 1), text
+
+
+def absence_insight(sim: gs.SimResult, team: str) -> tuple[float, str] | None:
+    """(score, text) on ``team``'s biggest absence and who absorbs his volume."""
+    p = sim.players[sim.players["team"] == team].copy()
+    if p.empty:
+        return None
+    for c in ("target_share_if_active", "carry_share_if_active"):
+        p[c] = pd.to_numeric(p.get(c), errors="coerce").fillna(0.0)
+    p["vol"] = p["target_share_if_active"] + p["carry_share_if_active"]
+    out = p[~p["active"].astype(bool) & (p["position"] != "QB")].sort_values("vol", ascending=False)
+    if out.empty or float(out["vol"].iloc[0]) < 0.08:
+        return None
+    o = out.iloc[0]
+    act = p[p["active"].astype(bool)].copy()
+    col = "target_share" if o["target_share_if_active"] >= o["carry_share_if_active"] else "carry_share"
+    act["gain"] = act[col] - act[f"{col}_if_active"]
+    unit = "targets" if col == "target_share" else "acarreos"
+    text = (f"**Volumen por bajas:** {team} juega sin {_short(o['player_name'])} ({o['position']}, "
+            f"{_pct(o[f'{col}_if_active'])} de los {unit} cuando juega).")
+    if not act.empty and float(act["gain"].max()) > 0.005:
+        g = act.sort_values("gain", ascending=False).iloc[0]
+        text += (f" El mayor beneficiado es {_short(g['player_name'])}: {_pct(g[col])} de los {unit} "
+                 f"(+{100 * float(g['gain']):.1f} pp).")
+    return 100 * float(o["vol"]) / 2, text
+
+
+def pace_insight(sim: gs.SimResult, away: str, home: str) -> tuple[float, str] | None:
+    """(score, text) on the market total vs a neutral game and the projected volume."""
+    pa, ph = sim.inputs.get(away), sim.inputs.get(home)
+    if pa is None or ph is None or pa.market_total is None:
+        return None
+    total = float(pa.market_total)
+    diff = total - gs.PACE_NEUTRAL_TOTAL
+    pts = {t: float(np.mean(sim.teams[t]["points"])) for t in (away, home) if t in sim.teams}
+    tono = "partido de ritmo alto" if diff >= 2 else "partido de ritmo bajo" if diff <= -2 else "ritmo neutral"
+    text = (f"**Ritmo:** total implícito {total:g} ({diff:+.1f} vs {gs.PACE_NEUTRAL_TOTAL:g} de referencia), {tono}. "
+            f"Volumen proyectado: {away} {pa.pred_plays:.0f} jugadas ({100 * pa.pred_pass_rate:.0f}% pase) y "
+            f"{home} {ph.pred_plays:.0f} ({100 * ph.pred_pass_rate:.0f}% pase)")
+    if len(pts) == 2:
+        text += f"; marcador medio {away} {pts[away]:.1f} – {pts[home]:.1f} {home}."
+    else:
+        text += "."
+    return 2 * abs(diff), text
+
+
+def favorite_insight(sim: gs.SimResult, away: str, home: str) -> tuple[float, str] | None:
+    if not {away, home} <= set(sim.teams):
+        return None
+    b = sim.scoreboard(away, home, top=1)
+    fav, p = (home, b["p_home"]) if b["p_home"] >= b["p_away"] else (away, b["p_away"])
+    margin = abs(b["home_mean"] - b["away_mean"])
+    return 0.5 * abs(p - 0.5) * 10, (f"**Favorito:** {fav} gana {_pct(p)} de las {b['n_trials']:,} simulaciones, "
+                                     f"por {margin:.1f} puntos de media.")
+
+
+def matchup_insights(sim: gs.SimResult, away: str, home: str, n: int = 3) -> list[str]:
+    """Up to ``n`` short Spanish insights from this simulation, strongest first, one per kind
+    (pass rush, target depth, absences, pace, favorite): everything comes from the sim's own inputs."""
+    kinds: dict[str, list[tuple[float, str]]] = {}
+    for team in (away, home):
+        for kind, fn in (("presion", pressure_insight), ("profundidad", depth_insight), ("bajas", absence_insight)):
+            r = fn(sim, team)
+            if r:
+                kinds.setdefault(kind, []).append(r)
+    for kind, fn in (("ritmo", pace_insight), ("favorito", favorite_insight)):
+        r = fn(sim, away, home)
+        if r:
+            kinds.setdefault(kind, []).append(r)
+    best = sorted((max(v, key=lambda x: x[0]) for v in kinds.values()), key=lambda x: x[0], reverse=True)
+    return [t for _, t in best[:n]]
+
+
 def usage_overrides(player: pd.Series, target_share: float, carry_share: float, snap_share: float,
                     tol: float = 1e-3) -> dict[str, dict[str, float]]:
     """Override dict for ``simulate_game``. Snap share scales opportunity: shares are multiplied
@@ -1300,6 +1527,204 @@ def cached_simulation(version: str, game_id: str, overrides_json: str, n_trials:
         return gs.simulate_game(game_id, json.loads(overrides_json) or None, con=con, model=model,
                                 n_trials=n_trials, seed=seed, depth=json.loads(depth),
                                 weather=json.loads(weather))
+
+
+SNAP_SCENARIOS = {"🎯 Simulación Típica": "typical", "🔀 Simulación Alternativa": "alternative",
+                  "🎲 Simulación Aleatoria": "random"}
+SNAP_SCENARIO_HELP = {
+    "typical": "De 50 partidos con la semilla fija sha256(game_id_typical), el más cercano al marcador y volumen "
+               "medianos del Monte Carlo. Siempre es el mismo partido.",
+    "alternative": "Semilla fija sha256(game_id_alternative): una sorpresa, el underdog gana con un marcador cercano "
+                   "al inverso del típico. Siempre es el mismo partido.",
+    "random": "Un partido cualquiera de la distribución; «Generar Nueva Aleatoria» sortea otro sin tocar los otros dos.",
+}
+
+
+@st.cache_data(show_spinner="Simulando el partido jugada por jugada…", max_entries=24)
+def cached_snap_game(version: str, game_id: str, scenario: str, random_seed: int | None, n_trials: int, seed: int,
+                     depth: str = "null", weather: str = "null", excluded: str = "[]") -> ss.SnapGame:
+    """One snap-by-snap game (``snap_sim``) from the same prepared inputs as the Monte Carlo sim
+    (depth overrides and weather included). ``typical`` / ``alternative`` use their fixed
+    sha256(game_id) seeds and ignore ``random_seed`` (pass None so the cache key never depends on it);
+    ``random`` plays ``random_seed`` (``session_state["snap_random_seed"]``).
+
+    ``excluded`` (JSON list of gsis ids): the What-If players; ``depth`` must already make them
+    inactive (:func:`what_if_spec`), so the Monte Carlo run (and with it ``summary_10k``) and the
+    snap-by-snap inputs are both re-simulated without them; they are also passed to
+    ``simulate_snap_by_snap`` as a guarantee and for the replay's badge (by name)."""
+    sim = cached_simulation(version, game_id, "{}", n_trials, seed, depth, weather)
+    with connect() as con:
+        gdate, home, away, spread = con.execute(
+            "SELECT game_date, home_team, away_team, spread_line FROM schedules WHERE game_id = ?", [game_id]).fetchall()[0]
+        model = cached_game_model(version, str(gdate))
+        prepared = gs.prepare_game(game_id, con=con, model=model, depth=json.loads(depth), weather=json.loads(weather))
+    inputs = ss.snap_inputs(prepared, str(away), str(home), sim,
+                            None if spread is None or pd.isna(spread) else float(spread))
+    names = dict(zip(prepared.players["gsis_id"].astype(str), prepared.players["player_name"]))
+    out = [names.get(str(x), str(x)) for x in json.loads(excluded)]
+    return ss.simulate_snap_by_snap(inputs, seed=int(random_seed) if scenario == "random" else None,
+                                    scenario=scenario, excluded_players=out)
+
+
+SNAP_TAB = "🏈 Snap-by-Snap Sim"
+
+
+SNAP_GAME_KEY, SNAP_OUT_KEY = "selected_game_id", "what_if_out_players"
+
+
+def selected_game_id() -> str | None:
+    return st.session_state.get(SNAP_GAME_KEY)
+
+
+def _drop_out_widgets() -> None:
+    for k in [k for k in st.session_state if str(k).startswith(("snap_out_away_", "snap_out_home_"))]:
+        del st.session_state[k]
+
+
+def sync_snap_game(game_id: str) -> None:
+    """Select the game the Snap-by-Snap tab replays (``session_state["selected_game_id"]``, shared by
+    the Player Sim selector, the replay's own selector and the buttons that open the replay). A new
+    game clears the What-If exclusions of the previous one."""
+    gid = str(game_id)
+    if st.session_state.get(SNAP_GAME_KEY) != gid:
+        st.session_state.pop(SNAP_OUT_KEY, None)
+        _drop_out_widgets()
+    st.session_state[SNAP_GAME_KEY] = gid
+
+
+def on_snap_game_select() -> None:
+    """``on_change`` of the replay tab's 'Seleccionar Partido' selector."""
+    if st.session_state.get("snap_game_select") is not None:
+        sync_snap_game(st.session_state["snap_game_select"])
+
+
+def snap_out(game_id: str) -> list[str]:
+    """gsis ids the replay of ``game_id`` is simulated without (the applied What-If exclusions)."""
+    if st.session_state.get(SNAP_GAME_KEY) != str(game_id):
+        return []
+    return [str(x) for x in st.session_state.get(SNAP_OUT_KEY) or []]
+
+
+def apply_snap_out(game_id: str) -> None:
+    """'⚡ Aplicar Bajas y Re-simular Partido': the two multiselects become the applied exclusions."""
+    gid = str(game_id)
+    picked = list(st.session_state.get(f"snap_out_away_{gid}") or []) + list(st.session_state.get(f"snap_out_home_{gid}") or [])
+    st.session_state[SNAP_GAME_KEY] = gid
+    st.session_state[SNAP_OUT_KEY] = [str(x) for x in picked]
+
+
+def restore_snap_rosters() -> None:
+    """'🔄 Restaurar Plantillas Completas': no exclusions, empty multiselects."""
+    st.session_state.pop(SNAP_OUT_KEY, None)
+    _drop_out_widgets()
+
+
+def sync_snap_from_explorer() -> None:
+    """``on_change`` of the Player Sim game selector: the replay follows the newly picked game."""
+    if st.session_state.get("exp_game") is not None:
+        sync_snap_game(st.session_state["exp_game"])
+
+
+def open_snap_tab(game_id: str) -> None:
+    """'Ver Simulación Snap-by-Snap' callback: sync the game and switch the main tabs to the replay
+    (callbacks run before the script, so the tab widget picks the new value up on this rerun)."""
+    sync_snap_game(game_id)
+    st.session_state["main_tabs"] = SNAP_TAB
+
+
+# ======================================================================================
+# What-If (same game without one or more players)
+# ======================================================================================
+WHATIF_TAB = "🧪 Simulador What-If (Sin Jugadores)"
+WHATIF_TRIALS = 10_000
+WHATIF_MARKET_STATS = tuple(sorted(set(gs.WHAT_IF_MARKET_STAT.values())))
+
+
+def what_if_spec(base_players: pd.DataFrame, depth: dict[str, Any] | None, out_ids: Sequence[str]) -> dict[str, Any]:
+    """Depth spec of the what-if: the sidebar spec plus ``out_ids`` inactive, with the backup QB
+    named as starter when the excluded list holds a starting QB."""
+    return gs.what_if_depth(depth, list(out_ids), gs.what_if_backup_qbs(base_players, list(out_ids)))
+
+
+def run_what_if(game_id: str, out_ids: Sequence[str]) -> None:
+    """'⚡ Correr 10,000 Simulaciones What-If' callback: remember which scenario to show (the two
+    simulations themselves are cached by :func:`cached_simulation`)."""
+    st.session_state["wi_result"] = {"game_id": str(game_id), "out": [str(x) for x in out_ids]}
+
+
+def open_snap_with_out(game_id: str, out_ids: Sequence[str]) -> None:
+    """'🏈 Ver Simulación Snap-by-Snap con estas Bajas' callback: open the replay tab on that game with
+    those players applied as exclusions (the replay's multiselects start from them)."""
+    open_snap_tab(game_id)
+    _drop_out_widgets()
+    st.session_state[SNAP_OUT_KEY] = [str(x) for x in out_ids]
+
+
+def game_main_lines(odds: pd.DataFrame, game_id: str, resolver: er.PlayerResolver | None = None,
+                    stats: Sequence[str] = WHATIF_MARKET_STATS, method: str = "shin",
+                    sharp_priority: Sequence[str] = dv.SHARP_BOOKS) -> pd.DataFrame:
+    """One main (non-alternate) market line per player and stat in a game: the line quoted by the
+    most books (ties: the lower), with its devigged market P(over) (:func:`main_line_fair_prob`,
+    sharp book first). Columns gsis_id, stat, line, market_prob, book."""
+    cols = ["gsis_id", "stat", "line", "market_prob", "book"]
+    if odds.empty or "game_id" not in odds:
+        return pd.DataFrame(columns=cols)
+    d = odds[(odds["game_id"] == game_id) & odds["is_player_prop"].astype(bool)].copy()
+    d["stat"] = d["base_market"].map(gs.MARKET_STATS.get)
+    d = d[d["stat"].isin(list(stats))]
+    if d.empty:
+        return pd.DataFrame(columns=cols)
+    if "gsis_id" not in d:
+        if resolver is None:
+            raise ValueError("resolver required to map player names to gsis_id")
+        d["gsis_id"], _ = resolve_player_rows(d, resolver)
+    d = d.dropna(subset=["gsis_id"])
+    rows = []
+    for (pid, stat), g in d.groupby(["gsis_id", "stat"]):
+        lines = player_book_lines(g, game_id, pid, stat)
+        main = lines[~lines["is_alternate"].astype(bool)].dropna(subset=["Over", "Under"])
+        if main.empty:
+            continue
+        counts = main.groupby("line")["bookmaker_key"].nunique()
+        line = float(counts[counts == counts.max()].index.min())
+        prob, book = main_line_fair_prob(lines, line, method, sharp_priority)
+        rows.append({"gsis_id": pid, "stat": stat, "line": line, "market_prob": prob, "book": book})
+    return pd.DataFrame(rows, columns=cols)
+
+
+@st.cache_data(show_spinner=False)
+def cached_game_main_lines(version: str, game_id: str, method: str, sharp_priority: tuple[str, ...]) -> pd.DataFrame:
+    odds = cached_latest_odds(version, True)
+    if odds.empty:
+        return game_main_lines(odds, game_id)
+    with connect() as con:
+        return game_main_lines(odds, game_id, make_resolver(con), method=method, sharp_priority=sharp_priority)
+
+
+def what_if_lines(main_lines: pd.DataFrame, players: pd.DataFrame) -> dict[str, dict[str, Any]]:
+    """gsis_id -> the main line of the player's position market (:data:`gs.WHAT_IF_MARKET_STAT`)."""
+    if main_lines is None or main_lines.empty:
+        return {}
+    pos = dict(zip(players["gsis_id"], players["position"]))
+    out: dict[str, dict[str, Any]] = {}
+    for r in main_lines.itertuples():
+        want = gs.WHAT_IF_MARKET_STAT.get(pos.get(r.gsis_id, ""))
+        if want == r.stat:
+            out[str(r.gsis_id)] = {"stat": r.stat, "line": float(r.line), "market_prob": float(r.market_prob),
+                                   "book": r.book}
+    return out
+
+
+def snap_random_seed() -> int:
+    """The random scenario's seed (drawn once per session, kept in ``session_state``)."""
+    if "snap_random_seed" not in st.session_state:
+        st.session_state["snap_random_seed"] = ss.new_random_seed()
+    return int(st.session_state["snap_random_seed"])
+
+
+def new_snap_random() -> None:
+    """'Generar Nueva Aleatoria' callback: a new random seed; typical / alternative are untouched."""
+    st.session_state["snap_random_seed"] = ss.new_random_seed()
 
 
 @st.cache_data(show_spinner=False)

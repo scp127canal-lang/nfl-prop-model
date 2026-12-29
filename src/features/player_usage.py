@@ -41,6 +41,15 @@ established players. The roster snapshot also marks upcoming rows of players on 
 (``RES``) or the practice squad (``DEV``) as out, and drops rows of players no longer on the team
 (cut / traded). Played games are never touched, so historical training rows stay point-in-time.
 
+Official active rosters (ESPN) overlay the nflverse snapshot for upcoming games
+(:func:`apply_live_rosters`; ``live_injuries.fetch_live_rosters``, stored in ``live_rosters`` by
+the CLI and used while fresh): a player whose team was read but who is not on its official
+roster is out with ``injury_status`` = ``"Fuera del roster actual"`` (``roster_status`` =
+``OFF_LIVE_ROSTER``; the simulator hands his share to the active teammates), practice squad /
+IR / suspended players are out, the official position replaces the stats one, and an active
+skill player missing from his team's upcoming pool (signed or traded in) gets a row for that
+team, with his recent usage (any team) as history.
+
 RYOE uses an expected-yards baseline per (down, distance, field-position) bucket built only from
 carries on earlier dates, shrunk toward the prior league mean.
 
@@ -62,6 +71,7 @@ import numpy as np
 import pandas as pd
 
 from src.config import resolve_adjustments
+from src.utils import entity_resolution as er
 
 logger = logging.getLogger(__name__)
 
@@ -104,7 +114,11 @@ SKILL_POSITIONS = ("QB", "RB", "FB", "WR", "TE")
 DEPTH_SNAP_PRIOR = {"QB": (0.97, 0.0), "RB": (0.55, 0.30, 0.12), "FB": (0.20, 0.08),
                     "WR": (0.85, 0.75, 0.55, 0.25, 0.10), "TE": (0.75, 0.30, 0.12)}
 NO_DEPTH_SNAP_PRIOR = {"QB": 0.0, "RB": 0.12, "FB": 0.08, "WR": 0.10, "TE": 0.12}
-ROSTER_OUT_STATUSES = {"RES": "IR", "DEV": "Practice squad", "INA": "Inactive"}   # on the team, not playing
+LIVE_OFF_ROSTER, LIVE_OFF_LABEL = "OFF_LIVE_ROSTER", "Fuera del roster actual"   # not on the ESPN roster
+ROSTER_OUT_STATUSES = {"RES": "IR", "DEV": "Practice squad", "INA": "Inactive", "SUS": "Suspended",
+                       LIVE_OFF_ROSTER: LIVE_OFF_LABEL}   # not playing (rows kept, shares redistributed)
+LIVE_ROSTER_TABLE = "live_rosters"
+LIVE_ROSTER_MAX_AGE_HOURS = 72   # an older stored snapshot is ignored
 ROSTER_RECENT_DAYS = 70        # roster rows of players who played for the team this recently are regular rows
 ROSTER_GONE_STATUSES = ["CUT", "RET", "TRD", "TRC", "EXE", "NOT_ON_ROSTER"]
 POSITION_GROUP = {"QB": "QB", "RB": "RB", "FB": "RB", "WR": "WR", "TE": "TE"}
@@ -515,6 +529,107 @@ def add_roster_rows(panel: pd.DataFrame, sched: pd.DataFrame, rosters: pd.DataFr
     return pd.concat([panel, new], ignore_index=True)
 
 
+def match_live_roster(live: pd.DataFrame, meta: pd.DataFrame, rosters: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Attach ``gsis_id`` to live roster rows by normalized name (entity_resolution), among known
+    players (``meta``: gsis_id, player_name, position). Several players with the same name: the
+    one on that team in the nflverse roster, then the one with the same position; still ambiguous
+    or unknown -> no id (the row is not used)."""
+    live = live.copy()
+    live["gsis_id"] = None
+    if live.empty or meta.empty:
+        return live
+    m = meta.dropna(subset=["player_name"]).drop_duplicates("gsis_id").copy()
+    m["norm_name"] = m["player_name"].map(er.normalize_name)
+    team_of = {}
+    if rosters is not None and not rosters.empty:
+        last = rosters.sort_values("season").groupby("gsis_id")["roster_team"].last()
+        team_of = last.to_dict()
+    by_norm: dict[str, list[tuple[str, str]]] = {}
+    for r in m.itertuples(index=False):
+        by_norm.setdefault(r.norm_name, []).append((r.gsis_id, r.position))
+    ids = []
+    for r in live.itertuples(index=False):
+        cands = by_norm.get(er.normalize_name(r.player_name), [])
+        if len(cands) > 1:
+            cands = [c for c in cands if team_of.get(c[0]) == r.team] or cands
+        if len(cands) > 1:
+            cands = [c for c in cands if c[1] == r.position] or cands
+        ids.append(cands[0][0] if len(cands) == 1 else None)
+    live["gsis_id"] = ids
+    return live
+
+
+def apply_live_rosters(panel: pd.DataFrame, live: pd.DataFrame | None, sched: pd.DataFrame,
+                       upcoming: set[str]) -> pd.DataFrame:
+    """Overlay the official rosters (``live``: team, gsis_id, player_name, position, roster_status;
+    see :func:`match_live_roster`) on the upcoming rows of the teams it covers (see module doc).
+    Played games are never touched."""
+    p = panel.reset_index(drop=True).copy()
+    if live is None or live.empty or not upcoming:
+        return p
+    teams = set(live["team"])
+    live = live.dropna(subset=["gsis_id"]).drop_duplicates(["gsis_id", "team"])
+    key = {(g, t): (st_, pos) for g, t, st_, pos in zip(live["gsis_id"], live["team"], live["roster_status"],
+                                                         live["position"])}
+    up = p["game_id"].isin(upcoming) & p["team"].isin(teams)
+    found = [key.get((g, t)) for g, t in zip(p.loc[up, "gsis_id"], p.loc[up, "team"])]
+    p.loc[up, "roster_status"] = [f[0] if f else LIVE_OFF_ROSTER for f in found]
+    if "position" in p:
+        p.loc[up, "position"] = [f[1] if f and f[1] in SKILL_POSITIONS else pos
+                                 for f, pos in zip(found, p.loc[up, "position"])]
+    off = up & (p["roster_status"] == LIVE_OFF_ROSTER)
+    no_history = off & p.get("roster_only", pd.Series(False, index=p.index)).fillna(False).astype(bool)
+    p = p[~no_history]               # nflverse-only backups who are not on the official roster: gone
+    act = live[(live["roster_status"] == "ACT") & live["position"].isin(SKILL_POSITIONS)]
+    games = sched[sched["game_id"].isin(upcoming)][["game_id", "team", "season", "week", "game_date", "opponent"]]
+    cand = games.merge(act[["gsis_id", "team", "position", "player_name"]], on="team", how="inner")
+    # traded between the two teams of the same game: his row in that game moves to the new team
+    row_of = {(g, gm): i for i, g, gm in zip(p.index, p["gsis_id"], p["game_id"])}
+    moved = 0
+    for g, gm, t, opp in zip(cand["gsis_id"], cand["game_id"], cand["team"], cand["opponent"]):
+        i = row_of.get((g, gm))
+        if i is not None and p.at[i, "team"] != t:
+            p.loc[i, ["team", "opponent", "roster_status", "depth_rank"]] = [t, opp, "ACT", np.nan]
+            moved += 1
+    have = set(row_of)
+    new = cand[[(g, gm) not in have for g, gm in zip(cand["gsis_id"], cand["game_id"])]]
+    if not new.empty:
+        names = p.dropna(subset=["player_name"]).drop_duplicates("gsis_id").set_index("gsis_id")["player_name"]             if "player_name" in p else pd.Series(dtype=object)
+        new = new.assign(eligible=True, roster_only=True, roster_status="ACT", depth_rank=np.nan,
+                         player_name=[names.get(g, n) for g, n in zip(new["gsis_id"], new["player_name"])])
+        p = pd.concat([p, new], ignore_index=True)
+    logger.info("Live rosters (%d teams): %d upcoming rows off the official roster, %d rows added (%d players), "
+                "%d moved to the new team", len(teams), int(off.sum()), len(new),
+                new["gsis_id"].nunique() if len(new) else 0, moved)
+    return p.reset_index(drop=True)
+
+
+def store_live_rosters(con: duckdb.DuckDBPyConnection, rosters: pd.DataFrame, fetched_at: str) -> None:
+    """Keep the latest official-roster snapshot in DuckDB (``live_rosters``)."""
+    df = rosters.assign(fetched_at=pd.Timestamp(fetched_at))
+    con.register("_live_rosters_df", df)
+    try:
+        con.execute(f"CREATE OR REPLACE TABLE {LIVE_ROSTER_TABLE} AS SELECT * FROM _live_rosters_df")
+    finally:
+        con.unregister("_live_rosters_df")
+
+
+def load_live_rosters(con: duckdb.DuckDBPyConnection, max_age_hours: float = LIVE_ROSTER_MAX_AGE_HOURS,
+                      now: pd.Timestamp | None = None) -> pd.DataFrame | None:
+    """The stored snapshot if it is fresh enough, else None."""
+    if not _table_exists(con, LIVE_ROSTER_TABLE):
+        return None
+    df = con.execute(f"SELECT * FROM {LIVE_ROSTER_TABLE}").df()
+    if df.empty:
+        return None
+    fetched = pd.to_datetime(df["fetched_at"], utc=True).max()
+    now = now if now is not None else pd.Timestamp.now(tz="UTC")
+    if now - fetched > pd.Timedelta(hours=max_age_hours):
+        logger.warning("Ignoring the live roster snapshot from %s (older than %sh)", fetched, max_age_hours)
+        return None
+    return df
+
+
 def promote_recent_roster_rows(panel: pd.DataFrame, days: int = ROSTER_RECENT_DAYS) -> pd.DataFrame:
     """A roster row for a player who recently played for this team (e.g. a starter in a game just
     beyond the eligibility lookback) is a regular row, not a no-history backup."""
@@ -750,7 +865,10 @@ def apply_injury_spillover(panel: pd.DataFrame, spans: Sequence[int] = SPANS, to
 # Orchestration
 # --------------------------------------------------------------------------------------
 def compute_player_features(con: duckdb.DuckDBPyConnection, spans: Sequence[int] = SPANS,
-                            adjustments: Mapping[str, bool] | None = None) -> pd.DataFrame:
+                            adjustments: Mapping[str, bool] | None = None,
+                            live_rosters: pd.DataFrame | None = None) -> pd.DataFrame:
+    """``live_rosters``: official rosters (``live_injuries.fetch_live_rosters`` frame); None reads the
+    stored ``live_rosters`` snapshot when fresh (:func:`load_live_rosters`)."""
     adj = resolve_adjustments(adjustments)
     stats = compute_player_game_stats(con)
     sched = team_schedule(con)
@@ -760,7 +878,11 @@ def compute_player_features(con: duckdb.DuckDBPyConnection, spans: Sequence[int]
     panel = build_panel(stats, sched)
     panel = add_roster_rows(panel, sched, rosters, upcoming)
     panel = attach_roster_context(panel, rosters, latest_depth_chart(con), upcoming)
-    panel = panel.merge(player_meta(stats, con, rosters), on="gsis_id", how="left")
+    meta = player_meta(stats, con, rosters)
+    panel = panel.merge(meta, on="gsis_id", how="left")
+    live = live_rosters if live_rosters is not None else load_live_rosters(con)
+    if live is not None and not live.empty:
+        panel = apply_live_rosters(panel, match_live_roster(live, meta, rosters), sched, upcoming)
     panel = panel[panel["position"].isin(SKILL_POSITIONS)].copy()
     panel["position_group"] = panel["position"].map(POSITION_GROUP)
     panel = attach_state(panel, state)
@@ -782,6 +904,76 @@ def compute_player_features(con: duckdb.DuckDBPyConnection, spans: Sequence[int]
     return panel[lead + rest].sort_values(["game_date", "game_id", "team", "gsis_id"]).reset_index(drop=True)
 
 
+# --------------------------------------------------------------------------------------
+# Scheme profile (point-in-time) -> DuckDB ``player_scheme``
+# --------------------------------------------------------------------------------------
+# Per player and played game, sums over his last ``PLAYER_SCHEME_WINDOW`` games (that game included):
+# as passer, dropbacks / passing yards / EPA with and without a sack or QB hit (pbp, every season) and under
+# a blitz (``participation``, NaN-free sums that stay 0 without data); as receiver, targets and yards on
+# short / deep passes (``team_ratings.DEEP_AIR_YARDS``). The simulator looks up the latest row strictly
+# before the game date, so the game itself never enters.
+PLAYER_SCHEME_WINDOW = 24
+PLAYER_SCHEME_TABLE = "player_scheme"
+PLAYER_SCHEME_SUMS = ("db_n", "press_n", "press_yds", "press_epa", "clean_yds", "clean_epa", "blitz_n", "blitz_yds",
+                      "blitz_epa", "short_tgt", "short_yds", "deep_tgt", "deep_yds")
+
+
+def compute_player_scheme(con: duckdb.DuckDBPyConnection, window: int = PLAYER_SCHEME_WINDOW) -> pd.DataFrame:
+    """One row per (``gsis_id``, played game) with the rolling scheme sums (see the block comment)."""
+    from src.features import team_ratings as tr
+
+    cols = ["gsis_id", "game_id", "game_date", *PLAYER_SCHEME_SUMS, "scheme_games"]
+    if not _table_exists(con, "pbp") or not _table_exists(con, "schedules"):
+        return pd.DataFrame(columns=cols)
+    df = con.execute(f"""
+        WITH d AS ({tr.scheme_plays_sql(con)}),
+        qb AS (
+            SELECT passer_id AS gsis_id, game_id,
+                   COUNT(*)::DOUBLE AS db_n, SUM(hit_sack)::DOUBLE AS press_n,
+                   SUM(pass_yds) FILTER (WHERE hit_sack = 1) AS press_yds,
+                   SUM(epa) FILTER (WHERE hit_sack = 1) AS press_epa,
+                   SUM(pass_yds) FILTER (WHERE hit_sack = 0) AS clean_yds,
+                   SUM(epa) FILTER (WHERE hit_sack = 0) AS clean_epa,
+                   COUNT(*) FILTER (WHERE pass_rushers >= 5)::DOUBLE AS blitz_n,
+                   SUM(pass_yds) FILTER (WHERE pass_rushers >= 5) AS blitz_yds,
+                   SUM(epa) FILTER (WHERE pass_rushers >= 5) AS blitz_epa
+            FROM d WHERE passer_id IS NOT NULL GROUP BY ALL
+        ),
+        rec AS (
+            SELECT receiver_id AS gsis_id, game_id,
+                   COUNT(*) FILTER (WHERE deep = 0)::DOUBLE AS short_tgt,
+                   SUM(pass_yds) FILTER (WHERE deep = 0) AS short_yds,
+                   COUNT(*) FILTER (WHERE deep = 1)::DOUBLE AS deep_tgt,
+                   SUM(pass_yds) FILTER (WHERE deep = 1) AS deep_yds
+            FROM d WHERE receiver_id IS NOT NULL AND deep IS NOT NULL GROUP BY ALL
+        )
+        SELECT COALESCE(qb.gsis_id, rec.gsis_id) AS gsis_id, COALESCE(qb.game_id, rec.game_id) AS game_id,
+               s.game_date, qb.* EXCLUDE (gsis_id, game_id), rec.* EXCLUDE (gsis_id, game_id)
+        FROM qb FULL OUTER JOIN rec ON qb.gsis_id = rec.gsis_id AND qb.game_id = rec.game_id
+        JOIN schedules s ON s.game_id = COALESCE(qb.game_id, rec.game_id)
+        WHERE s.game_date IS NOT NULL""").df()
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    df["game_date"] = pd.to_datetime(df["game_date"])
+    df[list(PLAYER_SCHEME_SUMS)] = df[list(PLAYER_SCHEME_SUMS)].fillna(0.0)
+    df = df.sort_values(["gsis_id", "game_date", "game_id"]).reset_index(drop=True)
+    roll = (df.groupby("gsis_id")[list(PLAYER_SCHEME_SUMS)].rolling(window, min_periods=1).sum()
+            .reset_index(level=0, drop=True))
+    out = df[["gsis_id", "game_id", "game_date"]].join(roll)
+    out["scheme_games"] = df.groupby("gsis_id").cumcount().clip(upper=window - 1) + 1
+    return out[cols]
+
+
+def build_player_scheme(con: duckdb.DuckDBPyConnection, table: str = PLAYER_SCHEME_TABLE) -> int:
+    df = compute_player_scheme(con)
+    df["game_date"] = pd.to_datetime(df["game_date"]).dt.date
+    con.register("_player_scheme_df", df)
+    con.execute(f"CREATE OR REPLACE TABLE {table} AS SELECT * FROM _player_scheme_df")
+    con.unregister("_player_scheme_df")
+    logger.info("Wrote %d rows to %s", len(df), table)
+    return len(df)
+
+
 def build_player_features(con: duckdb.DuckDBPyConnection, spans: Sequence[int] = SPANS,
                           table: str = "player_features") -> int:
     df = compute_player_features(con, spans)
@@ -796,10 +988,20 @@ def build_player_features(con: duckdb.DuckDBPyConnection, spans: Sequence[int] =
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Build point-in-time player usage features.")
     p.add_argument("--db-path", type=Path, default=DEFAULT_DB_PATH)
+    p.add_argument("--no-live-rosters", action="store_true",
+                   help="do not refresh the official ESPN rosters (a fresh stored snapshot is still used)")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     with duckdb.connect(str(args.db_path)) as con:
+        if not args.no_live_rosters:
+            from src.ingestion import live_injuries as li
+            res = li.fetch_live_rosters()
+            if res["teams"]:
+                store_live_rosters(con, res["rosters"], res["fetched_at"])
+            for e in res["errors"]:
+                logger.warning("live rosters: %s", e)
         build_player_features(con)
+        build_player_scheme(con)
     return 0
 
 

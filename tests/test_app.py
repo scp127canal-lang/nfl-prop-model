@@ -261,8 +261,11 @@ def _run_app(**session) -> AppTest:
 def test_app_renders_all_tabs_without_live_calls(env, no_network):
     at = _run_app()
     assert not at.exception, [e.value for e in at.exception]
-    assert [t.label for t in at.tabs] == ["📈 +EV Scanner", "🎲 Player Sim & Alt Lines", "🛒 Line Shopper",
-                                          "📊 Backtest & CLV"]
+    assert [t.label for t in at.tabs] == ["📈 +EV Scanner", "🎲 Player Sim & Alt Lines",
+                                          "🧪 Simulador What-If (Sin Jugadores)", "🛒 Line Shopper",
+                                          "📊 Backtest & CLV", "🏈 Snap-by-Snap Sim"]
+    assert "snap_scenario" not in at.session_state and not at.get("iframe")   # closed tab: no snap sim ran
+    assert "wi_game" not in at.session_state                                  # closed tab: no What-If sims
     assert at.sidebar.metric[0].value == "4,321"                         # remaining credits, read from cache
     pull = next(b for b in at.sidebar.button if b.label == "Pull Live Odds")
     assert pull.disabled                                                  # needs explicit approval first
@@ -514,7 +517,16 @@ def test_explorer_pricing_cards_and_context_strip(env, no_network):
     wins = [float(next(m for m in at.metric if m.label == f"Win {t}").value.rstrip("%")) for t in (away, home)]
     assert 0 < sum(wins) <= 100.05
     chips = [m.value for m in at.markdown if m.value.startswith(f"**{home} ") and m.value.endswith(f" {away}**")]
-    assert len(chips) == 5
+    assert len(chips) == 3                                                  # top 3 exact scores
+    # Matchup Simulation Card: win % split bar, starters side by side, Spanish insights
+    assert any("win-split" in m.value and f"{away} " in m.value and f"% {home}" in m.value for m in at.markdown)
+    starters = [d for d in at.dataframe if str(d.proto.alt).startswith("Proyección media de los titulares")]
+    assert len(starters) == 2
+    roles = [list(d.value["Rol"]) for d in starters]
+    assert all(r[0] == "QB" and set(r) <= {"QB", "RB1", "WR1", "WR2", "TE1"} for r in roles)
+    assert any(m.value == "**Key Matchup Insights**" for m in at.markdown)
+    insights = [m.value for m in at.markdown if m.value.startswith(":material/insights: **")]
+    assert 1 <= len(insights) <= 3
     fig = at.get("plotly_chart")[0].proto.spec
     assert "#00D47E" in fig and "Med: " in fig and "10th" in fig and "Line: 2.5" in fig
     assert no_network == []
@@ -536,4 +548,137 @@ def test_line_shopper_player_dropdown(env, no_network):
     assert selections() == "2"
     at.selectbox(key=key).set_value(state.ALL_PLAYERS).run()
     assert selections() == "4"
+    assert no_network == []
+
+
+def test_snap_by_snap_tab_replays_selected_game(env, no_network):
+    at = _run_app()
+    at.toggle(key="exp_past").set_value(True).run()
+    at.selectbox(key="exp_game").set_value(env["game_id"]).run()
+    at.session_state["main_tabs"] = "🏈 Snap-by-Snap Sim"
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert at.segmented_control(key="snap_scenario").value == "🎯 Simulación Típica"
+    assert "snap_random_seed" not in at.session_state            # no random seed until that mode is used
+    frames = at.get("iframe")
+    assert len(frames) == 1
+    html = frames[0].proto.srcdoc if hasattr(frames[0].proto, "srcdoc") else str(frames[0].proto)
+    assert "LAST PLAY" in html and env["home"] in html and "<canvas" in html
+    final = lambda: next(c.value for c in at.caption if c.value.startswith("Final **"))  # noqa: E731
+    typical = final()
+    at.segmented_control(key="snap_scenario").set_value("🔀 Simulación Alternativa").run()
+    assert not at.exception, [e.value for e in at.exception]
+    alternative = final()
+    assert alternative != typical
+    at.segmented_control(key="snap_scenario").set_value("🎲 Simulación Aleatoria").run()
+    assert not at.exception, [e.value for e in at.exception]
+    first = at.session_state["snap_random_seed"]
+    at.button(key="snap_new").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert at.session_state["snap_random_seed"] != first
+    at.segmented_control(key="snap_scenario").set_value("🎯 Simulación Típica").run()
+    assert final() == typical                                   # a new random game leaves the typical one alone
+    at.segmented_control(key="snap_scenario").set_value("🔀 Simulación Alternativa").run()
+    assert final() == alternative
+    assert no_network == []
+
+
+def test_player_sim_button_opens_the_same_game_in_snap_tab(env, no_network):
+    at = _run_app()
+    at.toggle(key="exp_past").set_value(True).run()
+    at.selectbox(key="exp_game").set_value(env["game_id"]).run()
+    assert at.session_state["selected_game_id"] == env["game_id"]          # kept in sync with the Player Sim selector
+    assert not at.get("iframe")                                         # replay tab still closed
+    at.button(key="exp_open_snap").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert at.session_state["main_tabs"] == "🏈 Snap-by-Snap Sim"
+    assert at.session_state["selected_game_id"] == env["game_id"]
+    frames = at.get("iframe")
+    assert len(frames) == 1
+    html = frames[0].proto.srcdoc if hasattr(frames[0].proto, "srcdoc") else str(frames[0].proto)
+    assert env["home"] in html and env["away"] in html
+    assert at.selectbox(key="snap_game_select").value == env["game_id"]   # the replay's own selector shows it
+    # the replay's ticker text is the "Play-by-play completo" table's description column, verbatim
+    import json as _json
+    data = _json.loads(html.split("const D = ", 1)[1].split(";\nconst P", 1)[0])
+    pbp = next(d.value for d in at.dataframe if "description" in d.value.columns)
+    assert [p["description"] for p in data["plays"]] == pbp["description"].tolist()
+    assert '$("desc").textContent = p.description;' in html
+    assert no_network == []
+
+
+def test_what_if_tab_runs_without_a_player_and_opens_the_replay(env, no_network):
+    at = _run_app()
+    at.toggle(key="exp_past").set_value(True).run()
+    at.selectbox(key="exp_game").set_value(env["game_id"]).run()
+    at.session_state["main_tabs"] = "🧪 Simulador What-If (Sin Jugadores)"
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert at.selectbox(key="wi_game").value == env["game_id"]           # synced with the active game
+    run = at.button(key="wi_run")
+    assert run.disabled                                                    # nobody marked OUT yet
+    away = at.multiselect(key=f"wi_out_away_{env['game_id']}")
+    home = at.multiselect(key=f"wi_out_home_{env['game_id']}")
+    assert away.options and home.options
+    wr = next(o for o in home.options if "(WR)" in o)
+    home.select(wr).run()
+    at.button(key="wi_run").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    res = at.session_state["wi_result"]
+    assert res["game_id"] == env["game_id"] and len(res["out"]) == 1
+    labels = [m.label for m in at.metric]
+    assert {f"Win % {env['away']}", f"Win % {env['home']}", "Marcador proyectado", "Total esperado"} <= set(labels)
+    table = next(d.value for d in at.dataframe if "Δ yds" in getattr(d.value, "columns", []))
+    out_row = table[table["Jugador"].str.endswith("· OUT")]
+    assert len(out_row) == 1 and out_row["Δ yds"].iloc[0] < 0 and table["Δ yds"].max() > 0
+    at.button(key="wi_open_snap").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert at.session_state["main_tabs"] == "🏈 Snap-by-Snap Sim"
+    assert at.session_state["what_if_out_players"] == res["out"]
+    assert at.session_state["selected_game_id"] == env["game_id"]
+    assert any("Simulación What-If · Sin:" in w.value for w in at.warning)
+    picked = at.multiselect(key=f"snap_out_home_{env['game_id']}").value + at.multiselect(key=f"snap_out_away_{env['game_id']}").value
+    assert len(picked) == 1                                                # the replay's multiselects start from them
+    assert len(at.get("iframe")) == 1
+    at.button(key="snap_restore").click().run()
+    assert "what_if_out_players" not in at.session_state and not any("What-If · Sin" in w.value for w in at.warning)
+    assert no_network == []
+
+
+def test_snap_tab_picks_any_game_and_resimulates_without_players(env, no_network):
+    import json as _json
+    at = _run_app()
+    at.toggle(key="exp_past").set_value(True).run()
+    at.selectbox(key="exp_game").set_value(env["game_id"]).run()
+    at.session_state["main_tabs"] = "🏈 Snap-by-Snap Sim"
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    sel = at.selectbox(key="snap_game_select")
+    assert sel.value == env["game_id"] and len(sel.options) > 1
+    data = lambda: _json.loads(at.get("iframe")[0].proto.srcdoc.split("const D = ", 1)[1].split(";\nconst P", 1)[0])  # noqa: E731
+    gid = env["game_id"]
+    home = at.multiselect(key=f"snap_out_home_{gid}")
+    away = at.multiselect(key=f"snap_out_away_{gid}")
+    assert any("(QB)" in o for o in home.options) and any("(WR)" in o for o in away.options)
+    base = data()
+    wr = next(o for o in home.options if "(WR)" in o)
+    home.select(wr).run()
+    assert not at.get("warning") or not any("What-If · Sin" in w.value for w in at.warning)   # not applied yet
+    at.button(key="snap_apply_out").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    out = at.session_state["what_if_out_players"]
+    assert len(out) == 1 and any("Simulación What-If · Sin:" in w.value for w in at.warning)
+    d = data()
+    assert len(d["excluded"]) == 1 and d["excluded"][0] in wr
+    assert all(out[0] not in side for side in (d["plays"][-1]["box"]["home"], d["plays"][-1]["box"]["away"]))
+    assert all(out[0] not in (p.get("primary_player"), p.get("secondary_player")) for p in d["plays"])
+    assert d["closing"]["summary_10k"] != base["closing"]["summary_10k"] or d["plays"] != base["plays"]
+    # switching game in the replay's selector clears the exclusions of the previous game
+    labels = sel.format_func.__self__                                   # game_id -> label (the dict behind format_func)
+    other = next(g for g in labels if g != gid)
+    at.selectbox(key="snap_game_select").set_value(other).run()
+    assert other != gid
+    assert not at.exception, [e.value for e in at.exception]
+    assert at.session_state["selected_game_id"] == other and "what_if_out_players" not in at.session_state
+    assert not any("What-If · Sin" in w.value for w in at.warning) and data()["excluded"] == []
     assert no_network == []
