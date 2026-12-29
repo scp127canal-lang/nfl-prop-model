@@ -7,12 +7,15 @@ reserved for profit/loss and best/off-market status, which always carry a text l
 from __future__ import annotations
 
 import hashlib
+from html import escape
 from typing import Sequence
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+
+from src.app.team_logos import logo_img
 
 SURFACE = "#161B22"
 PAPER = "#0E1117"
@@ -224,6 +227,13 @@ def score_label(home: str, away: str, home_pts: int, away_pts: int) -> str:
     return f"{home} {home_pts} – {away_pts} {away}"
 
 
+def matchup_title(away: str, home: str, size: int = 32) -> str:
+    """HTML 'logo AWAY @ HOME logo' line of the match cards; just the names if a logo is unavailable."""
+    return (f"<div class='matchup-title' style='display:flex;align-items:center;justify-content:center;gap:0.55rem;"
+            f"font-size:1.15rem;font-weight:700;margin:0.1rem 0 0.35rem 0'>{logo_img(away, size)}<span>{escape(away)}</span>"
+            f"<span style='color:{TEXT_2};font-weight:500'>@</span><span>{escape(home)}</span>{logo_img(home, size)}</div>")
+
+
 def win_split_bar(away: str, home: str, p_away: float, p_home: float, p_tie: float = 0.0) -> str:
     """HTML for a two-colour win-probability bar (away left, home right); ties split evenly."""
     a = 100 * (p_away + p_tie / 2)
@@ -262,6 +272,7 @@ def matchup_card(board: dict | None, away: str, home: str, starters: dict[str, p
             st.caption("Sin puntos de equipo simulados para este partido.")
             return
         n = board["n_trials"]
+        st.markdown(matchup_title(away, home), unsafe_allow_html=True)
         st.markdown(win_split_bar(away, home, board["p_away"], board["p_home"], board["p_tie"]),
                     unsafe_allow_html=True)
         c1, c2, c3, c4 = st.columns(4)
@@ -287,7 +298,7 @@ def matchup_card(board: dict | None, away: str, home: str, starters: dict[str, p
             for col, team, side in ((cols[0], away, "visitante"), (cols[1], home, "local")):
                 df = starters.get(team)
                 with col:
-                    st.markdown(f"**{team}** · {side}")
+                    st.markdown(f"{logo_img(team, 24)} **{team}** · {side}", unsafe_allow_html=True)
                     if df is None or df.empty:
                         st.caption("Sin titulares simulados.")
                         continue
@@ -311,6 +322,7 @@ def scoreboard_card(board: dict | None, away: str, home: str) -> None:
             st.caption("Sin puntos de equipo simulados para este partido.")
             return
         n = board["n_trials"]
+        st.markdown(matchup_title(away, home), unsafe_allow_html=True)
         c1, c2, c3, c4 = st.columns(4)
         c1.metric(f"{away} · visitante", f"{board['away_mean']:.1f}",
                   help=f"Puntos promedio de {away} en {n:,} simulaciones · mediana {board['away_median']:.0f}")

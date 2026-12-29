@@ -27,7 +27,10 @@ Layout (modern sports-broadcast look, Teko for numbers / clock / down & distance
   stay visible.
 
 The game data is embedded as JSON; text values are escaped in JS before being written into the DOM.
-The only network request is the Google Fonts stylesheet (system fallbacks if it is blocked).
+Network requests: the Google Fonts stylesheet (system fallbacks if it is blocked) and the two official
+team logos from ESPN's CDN (scorebug, midfield, FINAL screen). Logos are requested with CORS and checked
+on a scratch canvas before use, so they can never taint the recorded canvas; one that fails or takes
+longer than ``LOGO_TIMEOUT`` leaves the abbreviation look. The export waits for them before recording.
 Embedded with ``st.iframe`` (``streamlit.components.v1.html`` is deprecated in Streamlit 1.67), whose
 sandbox allows downloads.
 """
@@ -39,6 +42,7 @@ from typing import Any
 
 import streamlit as st
 
+from src.app.team_logos import team_logo_url
 from src.models import snap_sim as ss
 
 HEIGHT = 780
@@ -83,6 +87,7 @@ def replay_payload(game: ss.SnapGame) -> dict[str, Any]:
         q["box"] = p["box_score"]
         plays.append(q)
     return {"away": game.away, "home": game.home, "away_name": team_name(game.away), "home_name": team_name(game.home),
+            "away_logo": team_logo_url(game.away), "home_logo": team_logo_url(game.home),
             "away_colors": team_colors(game.away, 0),
             "home_colors": team_colors(game.home, 1), "names": {k: ss.short_name(v) for k, v in game.names.items()},
             "full_names": game.names, "positions": game.positions, "fields": list(ss.BOX_FIELDS),
@@ -140,6 +145,12 @@ html,body { margin:0; height:__HEIGHT__px; color:var(--text); overflow:hidden; f
 .tb { display:flex; flex-direction:column; justify-content:center; gap:5px; padding:0 12px; background:var(--panel);
       border:1px solid var(--pline); min-width:150px; }
 .tb.away { border-radius:10px 0 0 10px; } .tb.home { border-radius:0 10px 10px 0; align-items:flex-end; }
+.tb { position:relative; }
+.lg { display:none; position:absolute; top:50%; width:40px; height:40px; transform:translateY(-50%); }
+.lg img { width:100%; height:100%; object-fit:contain; display:block; }
+.tb.haslogo .lg { display:block; }
+.tb.away .lg { left:9px; } .tb.home .lg { right:9px; }
+.tb.away.haslogo { padding-left:57px; } .tb.home.haslogo { padding-right:57px; }
 .tn { display:flex; align-items:center; gap:7px; }
 .tb.home .tn { flex-direction:row-reverse; }
 .ab { font-family:var(--teko); font-weight:700; font-size:26px; line-height:0.9; letter-spacing:0.02em; padding-top:3px; }
@@ -214,6 +225,7 @@ html,body { margin:0; height:__HEIGHT__px; color:var(--text); overflow:hidden; f
 #outro { width:100%; height:100%; display:block; }
 #outrobar { position:absolute; top:12px; right:14px; display:flex; gap:8px; }
 #outrobar .btn { background:rgba(10,14,22,0.78); border:1px solid rgba(255,255,255,0.12); }
+@media (max-width: 1180px) { .tb.haslogo { min-width:0; } .tb.haslogo .nick { display:none; } }
 @media (max-width: 900px) {
   #app { grid-template-columns:minmax(0,1fr); } .box { display:none; }
   .tb { min-width:0; padding:0 8px; } .nick { display:none; } .sc { min-width:54px; font-size:40px; } #clock { min-width:90px; }
@@ -225,12 +237,12 @@ html,body { margin:0; height:__HEIGHT__px; color:var(--text); overflow:hidden; f
   <div class="box" id="boxA"></div>
   <div id="center">
     <div id="bug" role="group" aria-label="Marcador">
-      <div class="tb away"><div class="tn"><span class="ab" id="aAbbr"></span><span class="nick" id="aNick"></span><span class="pdot" id="aPoss" title="Posesión"></span></div>
+      <div class="tb away"><span class="lg" id="aLogo"></span><div class="tn"><span class="ab" id="aAbbr"></span><span class="nick" id="aNick"></span><span class="pdot" id="aPoss" title="Posesión"></span></div>
         <div class="tos" id="aTO"></div></div>
       <div class="sc" id="aSc"><span id="aScore">0</span></div>
       <div id="clock"><span id="qc">Q1 15:00</span><span id="fin">FINAL</span></div>
       <div class="sc" id="hSc"><span id="hScore">0</span></div>
-      <div class="tb home"><div class="tn"><span class="ab" id="hAbbr"></span><span class="nick" id="hNick"></span><span class="pdot" id="hPoss" title="Posesión"></span></div>
+      <div class="tb home"><span class="lg" id="hLogo"></span><div class="tn"><span class="ab" id="hAbbr"></span><span class="nick" id="hNick"></span><span class="pdot" id="hPoss" title="Posesión"></span></div>
         <div class="tos" id="hTO"></div></div>
     </div>
     <div id="wpline"><span class="pct" id="aPct">50%</span>
@@ -279,6 +291,49 @@ const jersey = { home: col.home[0], away: cdist(col.away[0], col.home[0]) < 90 ?
 const accent = { away: readable(col.away[0]), home: readable(col.home[0]) };
 const ORD = ["1ST","2ND","3RD","4TH"];
 const TEKO = `"Teko","Bahnschrift SemiBold Condensed","Arial Narrow",sans-serif`, INTER = `"Inter","Segoe UI",sans-serif`;
+
+// ------------------------------------------------------------------ official logos (ESPN CDN)
+// logos[side] is a square canvas once the image is loaded and proven readable, else null: every drawing
+// function then keeps the abbreviation look. Nothing changes while a video is being recorded.
+const LOGO_SRC = { away: D.away_logo, home: D.home_logo }, LOGO_TIMEOUT = 4000, LOGO_PX = 512;
+const logos = { away: null, home: null }, minis = {}, logoJobs = {}, MID = new Map();
+// square w x w copy of an image of size iw x ih, halved step by step: one big downscale looks jagged
+function shrink(src, iw, ih, w){
+  let m = Math.max(iw, ih), out = src;
+  do {
+    const n = m / 2 > w ? Math.round(m / 2) : w, f = n / Math.max(iw, ih), k = document.createElement("canvas");
+    k.width = k.height = n; const x = k.getContext("2d"); x.imageSmoothingQuality = "high";
+    if (out === src) x.drawImage(src, (n - iw * f) / 2, (n - ih * f) / 2, iw * f, ih * f); else x.drawImage(out, 0, 0, n, n);
+    out = k; m = n;
+  } while (m > w);
+  return out;
+}
+function adoptLogo(side, img){
+  if (logos[side] || rec) return;
+  let big, small;
+  try {
+    big = shrink(img, img.naturalWidth, img.naturalHeight, LOGO_PX); small = shrink(big, LOGO_PX, LOGO_PX, 128);
+    small.getContext("2d").getImageData(0, 0, 1, 1);      // throws if the image would taint the video canvas
+  } catch (e) { return; }
+  logos[side] = big; minis[side] = small; MID.clear();
+  const el = $(side[0] + "Logo"); img.alt = ""; el.replaceChildren(img); el.parentElement.classList.add("haslogo");
+  if (N && !playing) frame(P[cur], lastT);
+  if (outro && outro.done) paintOutro(OUTRO_DUR);
+}
+function loadLogo(side){
+  if (logos[side] || !LOGO_SRC[side]) return Promise.resolve();
+  return logoJobs[side] = logoJobs[side] || new Promise(resolve => {
+    const done = () => { clearTimeout(timer); delete logoJobs[side]; resolve(); };
+    const timer = setTimeout(done, LOGO_TIMEOUT);
+    const img = new Image(); img.crossOrigin = "anonymous";
+    img.onload = () => { adoptLogo(side, img); done(); };
+    img.onerror = done;
+    img.src = LOGO_SRC[side];
+  });
+}
+const loadLogos = () => Promise.all([loadLogo("away"), loadLogo("home")]);
+function drawLogo(c, side, x, y, size){ c.imageSmoothingQuality = "high";
+  c.drawImage(size <= 64 ? minis[side] : logos[side], x - size / 2, y - size / 2, size, size); }
 
 // ------------------------------------------------------------------ scorebug
 for (const s of ["away","home"]) { const k = s[0];
@@ -357,6 +412,25 @@ function goalpost(x){
   ctx.beginPath(); ctx.moveTo(l[0], l[1] - bar); ctx.lineTo(l[0], l[1] - bar - up);
   ctx.moveTo(r[0], r[1] - bar); ctx.lineTo(r[0], r[1] - bar - up); ctx.stroke(); ctx.restore();
 }
+// home logo painted on the turf at the 50: warped row by row with the field's own projection (once per
+// field size, then cached) and laid down at low opacity under the yard lines
+const MID_YDS = 26, MID_ALPHA = 0.20;
+function midLogo(){
+  if (!logos.home) return;
+  const px = ctx.getTransform().a || 1, key = [CW, CH, TOP, BOT, px].map(v => v.toFixed(2)).join();
+  let m = MID.get(key);
+  if (!m) {
+    if (MID.size > 3) MID.clear();
+    const y0 = 26.65 - MID_YDS / 2, half = y => proj(50 + MID_YDS / 2, y)[0] - CW / 2;
+    const top = proj(50, y0)[1], h = proj(50, y0 + MID_YDS)[1] - top, w = 2 * half(y0 + MID_YDS);
+    const k = document.createElement("canvas"); k.width = Math.max(1, Math.ceil(w * px)); k.height = Math.max(1, Math.round(h * px));
+    const x = k.getContext("2d"), sh = LOGO_PX / k.height; x.imageSmoothingQuality = "high";
+    for (let r = 0; r < k.height; r++) { const hw = half(y0 + MID_YDS * (r + 0.5) / k.height) * px;
+      x.drawImage(logos.home, 0, r * sh, LOGO_PX, sh, k.width / 2 - hw, r, 2 * hw, 1); }
+    m = {k, x: CW / 2 - w / 2, y: top, w, h}; MID.set(key, m);
+  }
+  ctx.save(); ctx.globalAlpha = MID_ALPHA; ctx.drawImage(m.k, m.x, m.y, m.w, m.h); ctx.restore();
+}
 function drawField(p){
   ctx.clearRect(0, 0, CW, CH);
   for (let k = 0; k < 20; k++) quad(k*5, k*5+5, k % 2 ? "#0F1815" : "#121D19");
@@ -365,6 +439,7 @@ function drawField(p){
   const c = proj(50, 28), gr = ctx.createRadialGradient(c[0], c[1], 10, c[0], c[1], CW * 0.6);
   gr.addColorStop(0, "rgba(46,74,64,0.55)"); gr.addColorStop(0.5, "rgba(22,35,31,0.25)"); gr.addColorStop(1, "rgba(0,0,0,0.5)");
   ctx.fillStyle = gr; ctx.fillRect(0, 0, CW, CH); ctx.restore();
+  midLogo();
   for (let x = 1; x < 100; x++) if (x % 5) yline(x, "rgba(255,255,255,0.055)", 1);          // faint 1-yard lines
   for (let x = 5; x < 100; x += 5) yline(x, x % 10 ? "rgba(255,255,255,0.26)" : "rgba(255,255,255,0.42)", x === 50 ? 2.2 : x % 10 ? 1.1 : 1.5);
   ctx.strokeStyle = "rgba(255,255,255,0.22)"; ctx.lineWidth = 1;
@@ -592,7 +667,7 @@ document.addEventListener("keydown", e => { if (e.target === slider || rec) retu
 const EXPORT_SPEED = 1, EXPORT_HOLD = 900, EXPORT_END_HOLD = 1500, EXPORT_FPS = 60, EXPORT_BPS = 12000000;
 const EXPORT_OUTRO_FADE = 600, EXPORT_OUTRO_TAIL = 500;   // ms: crossfade into the closing sequence, last frame held
 const EW = 1920, EH = 1080, LW = 1600, LH = 900, ES = EW / LW;
-let rec = null;
+let rec = null, preparing = false;
 function rr(c, x, y, w, h, r){ c.beginPath(); c.roundRect(x, y, w, h, r); }
 function fit(c, s, maxW){ if (c.measureText(s).width <= maxW) return s;
   while (s.length > 1 && c.measureText(s + "…").width > maxW) s = s.slice(0, -1); return s + "…"; }
@@ -635,23 +710,25 @@ function drawBoxC(c, side, q, x, y, w, h){
   c.restore();
 }
 function drawBugC(c, p, q, cx, y, done){
-  const H = 72, tw = 200, sw = 96, cw = 150, gap = 4, W = tw * 2 + sw * 2 + cw + gap * 4; let x = cx - W / 2;
+  const H = 72, LG = 48, tw = logos.away || logos.home ? 256 : 200, sw = 96, cw = 150, gap = 4, W = tw * 2 + sw * 2 + cw + gap * 4; let x = cx - W / 2;
   c.save(); c.shadowColor = "rgba(0,0,0,0.5)"; c.shadowBlur = 20; c.shadowOffsetY = 8;
   rr(c, x, y, W, H, 12); c.fillStyle = "#0B0E14"; c.fill(); c.restore();
   const block = (side, bx, right) => {
     c.fillStyle = "#0B0E14"; rr(c, bx, y, tw, H, right ? [0, 12, 12, 0] : [12, 0, 0, 12]); c.fill();
     c.strokeStyle = "rgba(255,255,255,0.07)"; c.stroke();
+    const pad = logos[side] ? 16 + LG + 8 : 16;           // text starts after the mini logo
+    if (logos[side]) drawLogo(c, side, right ? bx + tw - 12 - LG / 2 : bx + 12 + LG / 2, y + H / 2, LG);
     c.textBaseline = "middle"; c.font = `700 34px ${TEKO}`; c.fillStyle = accent[side];
     const a = abbr[side], aw = c.measureText(a).width;
     c.font = `600 14px ${INTER}`; const nw = c.measureText(nick[side]).width;
-    const ax = right ? bx + tw - 16 - aw : bx + 16, nx = right ? ax - 8 - nw : ax + aw + 8;
+    const ax = right ? bx + tw - pad - aw : bx + pad, nx = right ? ax - 8 - nw : ax + aw + 8;
     c.font = `700 34px ${TEKO}`; c.textAlign = "left"; c.fillText(a, ax, y + 30);
     c.font = `600 14px ${INTER}`; c.fillStyle = "#8A94A6"; c.fillText(nick[side], nx, y + 28);
     if (p.possession === side) { const dx = right ? nx - 12 : nx + nw + 12;
       c.save(); c.shadowColor = "#F2C14E"; c.shadowBlur = 10; c.beginPath(); c.arc(dx, y + 28, 5, 0, Math.PI * 2);
       c.fillStyle = "#F2C14E"; c.fill(); c.restore(); }
     const n = q[`${side}_timeouts`];
-    for (let k = 0; k < 3; k++) { const bw = 22, tx = right ? bx + tw - 16 - (k + 1) * (bw + 5) + 5 : bx + 16 + k * (bw + 5);
+    for (let k = 0; k < 3; k++) { const bw = 22, tx = right ? bx + tw - pad - (k + 1) * (bw + 5) + 5 : bx + pad + k * (bw + 5);
       c.fillStyle = k < n ? "#F2C14E" : "rgba(255,255,255,0.12)"; rr(c, tx, y + 52, bw, 5, 2); c.fill(); }
   };
   const score = (side, sx) => { const gr = c.createLinearGradient(0, y, 0, y + H);
@@ -752,7 +829,9 @@ async function exportVideo(){
   if (rec) { if (rec.mr.state !== "inactive") { rec.stopping = true; rec.mr.stop(); } return; }   // Detener / Guardar
   if (!N) return;
   if (!window.MediaRecorder || !HTMLCanvasElement.prototype.captureStream) { flash("Este navegador no puede grabar video (MediaRecorder)."); return; }
-  try { await document.fonts.ready; } catch (e) {}
+  if (preparing) return;
+  preparing = true; $("exp").disabled = true;              // fonts and logos first (never longer than LOGO_TIMEOUT)
+  try { await document.fonts.ready; await loadLogos(); } catch (e) {} finally { preparing = false; $("exp").disabled = false; }
   setPlaying(false);
   const E = document.createElement("canvas"); E.width = EW; E.height = EH;
   const c = E.getContext("2d"), mime = pickMime(), ext = mime.includes("mp4") ? "mp4" : "webm";
@@ -833,13 +912,21 @@ function badge(c, side, x, y, size){
   c.font = `700 ${Math.round(size * 0.52)}px ${TEKO}`; c.fillStyle = "#fff"; c.textAlign = "center"; c.textBaseline = "middle";
   c.fillText(abbr[side], x, y + size * 0.06);
 }
+// FINAL screen: the official logo over a soft glow in the team's primary colour (or the abbreviation badge)
+function crest(c, side, x, y){
+  if (!logos[side]) { badge(c, side, x, y, 108); return; }
+  const R = 165, g = c.createRadialGradient(x, y, 10, x, y, R);
+  g.addColorStop(0, alpha(col[side][0], 0.75)); g.addColorStop(0.5, alpha(col[side][0], 0.32)); g.addColorStop(1, alpha(col[side][0], 0));
+  c.fillStyle = g; c.fillRect(x - R, y - R, 2 * R, 2 * R);
+  drawLogo(c, side, x, y - 8, 150);
+}
 const ttl = (c, text, x, y, size, color, spacing) => { c.font = `700 ${size}px ${INTER}`; track(c, spacing || 0);
   c.fillStyle = color || "#8A94A6"; c.textAlign = "center"; c.textBaseline = "middle"; c.fillText(text, x, y); track(c, 0); };
 function outroFinal(c, el){                      // screen 1: Final, score, quarters, WP every snap
   const fin = P[N - 1], aw = fin.away_score, hm = fin.home_score, rise = (1 - easeOut(el / 0.6)) * 18;
   c.save(); c.translate(0, rise);
   ttl(c, "FINAL", LW / 2, 64, 20, "#F2C14E", 8);
-  badge(c, "away", 470, 168, 108); badge(c, "home", 1130, 168, 108);
+  crest(c, "away", 470, 168); crest(c, "home", 1130, 168);
   c.font = `600 20px ${INTER}`; c.fillStyle = "#C9D1DC"; c.textAlign = "center";
   c.fillText(nick.away, 470, 248); c.fillText(nick.home, 1130, 248);
   c.font = `700 168px ${TEKO}`; c.textBaseline = "middle";
@@ -988,6 +1075,7 @@ function drawWIBadgeC(c, x, y){
 // a resize only redraws the current frame (the animation loops redraw on their own while running)
 window.addEventListener("resize", () => { resize(); if (!N) drawField(null); else if (!playing && !rec) frame(P[cur], lastT); });
 resize();
+loadLogos();                                              // preload now, long before the first play or a recording
 if (N) show(0, 0); else { $("desc").textContent = "Sin jugadas simuladas."; drawField(null); }
 // web fonts arrive after the first paint: redraw the canvas once they are ready
 if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { if (N && !playing && !rec) frame(P[cur], lastT); });
