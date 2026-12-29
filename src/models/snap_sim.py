@@ -873,6 +873,9 @@ class SnapGame:
                 "kicking_stats": self.kicking_stats, "summary_10k": self.summary_10k,
                 "away_score": self.away_score, "home_score": self.home_score}
 
+    def openings(self, away_name: str | None = None, home_name: str | None = None) -> list[dict[str, Any]]:
+        return openings(self.plays, away_name or self.away, home_name or self.home)
+
     @property
     def away_score(self) -> int:
         return int(self.plays[-1]["away_score"]) if self.plays else 0
@@ -886,6 +889,38 @@ class SnapGame:
 
 
 QUARTERS = ("Q1", "Q2", "Q3", "Q4", "OT")
+KICKOFF_CATCH_YARDLINE = 6       # where the returner fields the opening kickoffs (display only)
+
+
+def openings(plays: Sequence[Mapping[str, Any]], away: str, home: str) -> list[dict[str, Any]]:
+    """The animated openings of the replay: coin toss + kickoff before the first snap and the kickoff of the
+    second half. Purely descriptive (no play, clock or statistic changes): who receives and where the
+    return ends come from the drive the engine actually played.
+
+    ``before_play``: index in ``plays`` of the snap it precedes. The toss winner defers, so he kicks off
+    first and receives after half-time. ``kick_x`` / ``catch_x`` / ``start_x`` are field coordinates
+    (yards from the away goal line, like ``field_x``)."""
+    nick = {"away": away, "home": home}
+    first = {q: next((i for i, p in enumerate(plays) if p["quarter"] == q), None) for q in ("Q1", "Q3")}
+    out = []
+    for q, i in first.items():
+        if i is None:
+            continue
+        p = plays[i]
+        rec, kick = str(p["possession"]), _other(str(p["possession"]))
+        from_goal = lambda side, y: float(y if side == "away" else 100 - y)  # noqa: E731
+        op: dict[str, Any] = {
+            "before_play": i, "quarter": q, "kind": "coin_toss" if q == "Q1" else "kickoff",
+            "kicking": kick, "receiving": rec, "kick_x": from_goal(kick, KICKOFF_YARDLINE),
+            "catch_x": from_goal(rec, KICKOFF_CATCH_YARDLINE), "start_x": float(p["field_x"]),
+            "kickoff_captions": [f"{nick[kick]} kick off to {nick[rec]}",
+                                 f"{nick[rec]} return it to {p['yard_label']}"]}
+        if q == "Q1":
+            op.update(winner=kick, coin_captions=["Coin toss", "The coin is in the air",
+                                                  f"{nick[kick]} win the toss and defer",
+                                                  f"{nick[rec]} will receive"])
+        out.append(op)
+    return out
 
 
 def quarter_scores(plays: Sequence[Mapping[str, Any]]) -> dict[str, Any]:

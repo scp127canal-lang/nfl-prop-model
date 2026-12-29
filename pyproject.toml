@@ -22,6 +22,7 @@ dependencies = [
     "python-dotenv>=1.0",
     "streamlit>=1.35",
     "plotly>=5.20",
+    "pillow>=10.1",
 ]
 
 [project.optional-dependencies]
@@ -29,6 +30,7 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
 ]
+social = ["tweepy>=4.14"]      # scripts/publish_x_thread.py --publish
 
 [project.scripts]
 nfl-odds = "src.ingestion.odds_client:main"

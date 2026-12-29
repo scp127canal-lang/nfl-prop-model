@@ -10,6 +10,7 @@ DuckDB read and simulation goes through ``st.cache_data`` / ``st.cache_resource`
 
 from __future__ import annotations
 
+import hashlib
 import json
 
 import numpy as np
@@ -18,6 +19,7 @@ import streamlit as st
 
 from src.app import components as ui
 from src.app import snap_replay_component as snap_ui
+from src.app import social_studio as social
 from src.app import state
 from src.evaluation import devig as dv
 from src.ingestion import odds_client as oc
@@ -698,6 +700,80 @@ def snap_tab(version: str, settings: state.Settings) -> None:
                      column_config={"win_prob_away": st.column_config.NumberColumn(f"WP {snap.away}", format="percent")})
 
 
+THREAD_TAB = state.THREAD_TAB
+
+
+def thread_tab(version: str, settings: state.Settings) -> None:
+    """📱 Six ready-to-post texts, the box-score card and the package for ``scripts/publish_x_thread.py``."""
+    st.subheader("X / Twitter Thread Studio")
+    games = state.cached_explorer_games(version, bool(st.session_state.get("exp_past", False)))
+    if games.empty:
+        st.info("No simulatable games (need `player_features` rows).")
+        return
+    ids = games["game_id"].tolist()
+    gid = state.selected_game_id() or st.session_state.get("exp_game")
+    if gid not in ids:
+        gid = ids[0]
+    if st.session_state.get("thread_game") != gid:            # follow selections made in the other tabs
+        st.session_state["thread_game"] = gid
+    with st.container(horizontal=True, vertical_alignment="bottom", gap="small"):
+        st.selectbox("Partido", ids, key="thread_game", width=340, on_change=state.sync_snap_from_thread,
+                     format_func=dict(zip(games["game_id"], games["label"])).get)
+        lang = social.LANGS[st.segmented_control("Idioma", list(social.LANGS), default="Español", required=True,
+                                                 key="thread_lang")]
+    game = games.set_index("game_id").loc[gid].to_dict()
+    away, home = str(game["away_team"]), str(game["home_team"])
+    spec, wjson = state.applied_depth_spec(), state.weather_json(state.game_weather(version, gid))
+    sim = lambda n, s: state.cached_simulation(version, gid, "{}", n, settings.seed, state.depth_json(s), wjson)  # noqa: E731
+    try:
+        base = sim(state.WHATIF_TRIALS, spec)
+        out = [x for x in state.thread_out(gid) if x in set(base.players["gsis_id"])]
+        # same call as the replay tab, so the box score is the one in the exported video
+        snap_spec = state.what_if_spec(sim(settings.n_trials, spec).players, spec, out) if out else spec
+        snap = state.cached_snap_game(version, gid, "typical", None, settings.n_trials, settings.seed,
+                                      state.depth_json(snap_spec), wjson, json.dumps(sorted(out)))
+        data = social.ThreadData(
+            game_id=gid, away=away, home=home, base=base, sim=sim(state.WHATIF_TRIALS, snap_spec) if out else base,
+            snap=snap, out=out, rush_def=state.cached_rush_defense(version, gid),
+            market=social.game_market(state.cached_latest_odds(version, True), gid, settings.devig_method,
+                                      settings.sharp_priority(), game.get("spread_line"), game.get("total_line")),
+            lines=state.cached_game_main_lines(version, gid, settings.devig_method, settings.sharp_priority()))
+        tweets = social.build_thread(data, lang)
+    except ValueError as exc:
+        st.warning(str(exc))
+        return
+    if out:
+        st.warning("🧪 Hilo What-If · Sin: " + ", ".join(f"**{data.name(x, short=False)}**" for x in out))
+    else:
+        st.caption("Sin bajas What-If: el tuit 2 usa el box score de la Simulación Típica. Marca jugadores OUT en "
+                   f"{WHATIF_TAB} o en {SNAP_TAB} para comparar escenarios.")
+    if data.market["p_home"] is None:
+        st.caption("Sin cuotas de moneyline para este partido: el tuit 1 omite la probabilidad del mercado.")
+    left, right = st.columns([3, 2])
+    with left:
+        final = []
+        for t in tweets:
+            key = f"thread_{t['n']}_{hashlib.sha256((gid + lang + t['text']).encode()).hexdigest()[:12]}"
+            tag = {"video": " · 🎬 adjunta el video 1080p", "box_score": " · 🖼️ tarjeta PNG"}.get(t["media"], "")
+            text = st.text_area(f"Tuit {t['n']}/6{tag}", t["text"], key=key, height=200)
+            n = social.tweet_length(text)
+            (st.caption if n <= social.MAX_CHARS else st.error)(f"{n}/{social.MAX_CHARS} caracteres")
+            final.append({**t, "text": text})
+    with right:
+        png = social.box_score_card(data, state.logo_bytes)
+        st.image(png, caption="Tarjeta del tuit 2 (1200×1350)")
+        stem = f"{away}_at_{home}"
+        st.download_button("🖼️ Descargar tarjeta PNG", png, f"{stem}_box_score.png", "image/png", key="thread_png")
+        st.button("🎬 Abrir el replay para exportar el video", key="thread_open_snap", on_click=state.open_typical_replay,
+                  args=(gid, out), help="Abre la Simulación Típica con estas mismas bajas: es el partido que describe el hilo.")
+        st.download_button("📦 Exportar Paquete de Hilo (.json + PNG)",
+                           social.package_zip(social.thread_package(data, final, lang), png), f"{stem}_thread.zip",
+                           "application/zip", key="thread_zip", type="primary",
+                           disabled=any(social.tweet_length(t["text"]) > social.MAX_CHARS or not t["text"].strip() for t in final))
+        st.caption(f"Publicar: `python scripts/publish_x_thread.py {stem}_thread.zip --video {social.video_basename(away, home)}.mp4` "
+                   "(simulacro; agrega `--publish` para publicarlo de verdad).")
+
+
 def _reset_sliders(k: str, ts: float, cs: float, ss: float) -> None:
     st.session_state[f"ts_{k}"], st.session_state[f"cs_{k}"], st.session_state[f"ss_{k}"] = ts, cs, ss
 
@@ -933,8 +1009,8 @@ def main() -> None:
     version = state.db_version()
     settings = sidebar(version)
     # on_change="rerun" only to know which tab is open: the What-If and snap-by-snap tabs simulate only when shown
-    t1, t2, t6, t3, t4, t5 = st.tabs(["📈 +EV Scanner", "🎲 Player Sim & Alt Lines", WHATIF_TAB, "🛒 Line Shopper",
-                                      "📊 Backtest & CLV", SNAP_TAB], key="main_tabs", on_change="rerun")
+    t1, t2, t6, t3, t4, t5, t7 = st.tabs(["📈 +EV Scanner", "🎲 Player Sim & Alt Lines", WHATIF_TAB, "🛒 Line Shopper",
+                                      "📊 Backtest & CLV", SNAP_TAB, THREAD_TAB], key="main_tabs", on_change="rerun")
     with t1:
         scanner_tab(version, settings)
     with t2:
@@ -949,6 +1025,9 @@ def main() -> None:
     if t5.open:
         with t5:
             snap_tab(version, settings)
+    if t7.open:
+        with t7:
+            thread_tab(version, settings)
 
 
 if __name__ == "__main__":

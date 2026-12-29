@@ -366,7 +366,7 @@ def test_export_button_lives_in_the_controls_and_names_the_file(games):
     mimes = html.split("function pickMime", 1)[1].split("]", 1)[0]
     assert mimes.index("video/mp4;codecs=avc1") < mimes.index("video/webm;codecs=vp9") < mimes.index("video/webm;codecs=vp8")
     # the compositor draws the full description (wrapped, not truncated) in the exported LAST PLAY bar
-    assert "wrap(c, p.description" in html
+    assert "wrap(c, cap ? cap.text : p.description" in html
     assert sr.team_name("DET") == "Lions" and sr.team_name("XYZ") == "XYZ"
 
 

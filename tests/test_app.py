@@ -263,7 +263,8 @@ def test_app_renders_all_tabs_without_live_calls(env, no_network):
     assert not at.exception, [e.value for e in at.exception]
     assert [t.label for t in at.tabs] == ["📈 +EV Scanner", "🎲 Player Sim & Alt Lines",
                                           "🧪 Simulador What-If (Sin Jugadores)", "🛒 Line Shopper",
-                                          "📊 Backtest & CLV", "🏈 Snap-by-Snap Sim"]
+                                          "📊 Backtest & CLV", "🏈 Snap-by-Snap Sim",
+                                          "📱 X / Twitter Thread Studio"]
     assert "snap_scenario" not in at.session_state and not at.get("iframe")   # closed tab: no snap sim ran
     assert "wi_game" not in at.session_state                                  # closed tab: no What-If sims
     assert at.sidebar.metric[0].value == "4,321"                         # remaining credits, read from cache
@@ -681,4 +682,27 @@ def test_snap_tab_picks_any_game_and_resimulates_without_players(env, no_network
     assert not at.exception, [e.value for e in at.exception]
     assert at.session_state["selected_game_id"] == other and "what_if_out_players" not in at.session_state
     assert not any("What-If · Sin" in w.value for w in at.warning) and data()["excluded"] == []
+    assert no_network == []
+
+
+def test_thread_studio_tab_builds_six_posts_and_the_package(env, no_network, monkeypatch):
+    monkeypatch.setattr(state, "logo_bytes", lambda url: None)
+    at = _run_app()
+    at.toggle(key="exp_past").set_value(True).run()
+    at.selectbox(key="exp_game").set_value(env["game_id"]).run()
+    assert not at.text_area                                       # closed tab: nothing simulated or drawn
+    at.session_state["main_tabs"] = state.THREAD_TAB
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    posts = lambda: [t.value for t in at.text_area if str(t.key).startswith("thread_")]  # noqa: E731
+    assert len(posts()) == 6 and "simulaciones" in posts()[0]
+    assert at.selectbox(key="thread_game").value == env["game_id"]
+    at.segmented_control(key="thread_lang").set_value("English").run()
+    assert not at.exception and len(posts()) == 6 and "simulations" in posts()[0]
+    at.text_area[0].set_value("x" * 281).run()                    # too long: flagged, package blocked
+    assert any("281/280" in e.value for e in at.error)
+    at.button(key="thread_open_snap").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert at.session_state["main_tabs"] == "🏈 Snap-by-Snap Sim" and at.get("iframe")
+    assert at.segmented_control(key="snap_scenario").value == "🎯 Simulación Típica"
     assert no_network == []

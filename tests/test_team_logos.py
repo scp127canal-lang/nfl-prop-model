@@ -39,7 +39,7 @@ def test_matchup_title_shows_both_logos_next_to_the_names():
 @pytest.fixture
 def html():
     game = SimpleNamespace(plays=[], away="WAS", home="LA", names={}, positions={}, pregame_win_prob_away=0.5,
-                           scenario="typical", seed=1, closing=lambda: {}, excluded=[])
+                           scenario="typical", seed=1, closing=lambda: {}, openings=lambda *names: [], excluded=[])
     return sr.replay_html(game)
 
 

@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Iterator, Sequence
 
 import duckdb
+import httpx
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -1567,6 +1568,7 @@ def cached_snap_game(version: str, game_id: str, scenario: str, random_seed: int
 
 
 SNAP_TAB = "🏈 Snap-by-Snap Sim"
+THREAD_TAB = "📱 X / Twitter Thread Studio"
 
 
 SNAP_GAME_KEY, SNAP_OUT_KEY = "selected_game_id", "what_if_out_players"
@@ -1623,6 +1625,12 @@ def sync_snap_from_explorer() -> None:
     """``on_change`` of the Player Sim game selector: the replay follows the newly picked game."""
     if st.session_state.get("exp_game") is not None:
         sync_snap_game(st.session_state["exp_game"])
+
+
+def sync_snap_from_thread() -> None:
+    """``on_change`` of the Thread Studio game selector."""
+    if st.session_state.get("thread_game") is not None:
+        sync_snap_game(st.session_state["thread_game"])
 
 
 def open_snap_tab(game_id: str) -> None:
@@ -1699,6 +1707,43 @@ def cached_game_main_lines(version: str, game_id: str, method: str, sharp_priori
         return game_main_lines(odds, game_id)
     with connect() as con:
         return game_main_lines(odds, game_id, make_resolver(con), method=method, sharp_priority=sharp_priority)
+
+
+def thread_out(game_id: str) -> list[str]:
+    """What-If players the Thread Studio writes about: the replay's applied exclusions, else the last
+    What-If run of this game."""
+    out = snap_out(game_id)
+    res = st.session_state.get("wi_result") or {}
+    return out or ([str(x) for x in res.get("out", [])] if res.get("game_id") == str(game_id) else [])
+
+
+def open_typical_replay(game_id: str, out_ids: Sequence[str]) -> None:
+    """'🎬 Abrir el replay' callback: the replay tab on the very game the thread describes."""
+    open_snap_with_out(game_id, out_ids)
+    st.session_state["snap_scenario"] = next(k for k, v in SNAP_SCENARIOS.items() if v == "typical")
+
+
+@st.cache_data(show_spinner=False, ttl=86400, max_entries=64)
+def _logo_bytes(url: str) -> bytes:
+    r = httpx.get(url, timeout=6.0, follow_redirects=True)
+    r.raise_for_status()
+    return r.content
+
+
+def logo_bytes(url: str) -> bytes | None:
+    """Logo image from ESPN's CDN, None if it cannot be loaded (failures are not cached)."""
+    try:
+        return _logo_bytes(url)
+    except Exception as exc:  # noqa: BLE001 - the card falls back to the abbreviation
+        logger.warning("logo unavailable (%s): %s", url, type(exc).__name__)
+        return None
+
+
+@st.cache_data(show_spinner=False, max_entries=32)
+def cached_rush_defense(version: str, game_id: str) -> dict[str, dict[str, float]]:
+    from src.app import social_studio
+    with connect() as con:
+        return social_studio.rush_defense(con, game_id)
 
 
 def what_if_lines(main_lines: pd.DataFrame, players: pd.DataFrame) -> dict[str, dict[str, Any]]:

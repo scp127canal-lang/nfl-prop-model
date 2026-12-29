@@ -26,6 +26,9 @@ Layout (modern sports-broadcast look, Teko for numbers / clock / down & distance
   play, ~8 min for a full game), keeps the video in memory until it is saved, and needs the tab to
   stay visible.
 
+Openings (``SnapGame.openings``): a coin toss at the 50 and the kickoff before the first snap, and the
+kickoff of the second half, live and in the export (:data:`COIN_S` + :data:`KICK_S` seconds in the JS).
+
 The game data is embedded as JSON; text values are escaped in JS before being written into the DOM.
 Network requests: the Google Fonts stylesheet (system fallbacks if it is blocked) and the two official
 team logos from ESPN's CDN (scorebug, both end zones, midfield, FINAL screen). Logos are requested with CORS and checked
@@ -92,6 +95,7 @@ def replay_payload(game: ss.SnapGame) -> dict[str, Any]:
             "home_colors": team_colors(game.home, 1), "names": {k: ss.short_name(v) for k, v in game.names.items()},
             "full_names": game.names, "positions": game.positions, "fields": list(ss.BOX_FIELDS),
             "pregame_wp": game.pregame_win_prob_away, "scenario": game.scenario, "seed": game.seed, "plays": plays,
+            "openings": game.openings(team_name(game.away), team_name(game.home)),
             "closing": game.closing(), "excluded": list(game.excluded)}
 
 
@@ -648,6 +652,86 @@ function frame(p, t){
   if (chip) tag(chip[0][0], chip[0][1], chip[1], {bg: chip[2], border: chip[2], color: "#0B0F14", lift: 36});
 }
 
+// ------------------------------------------------------------------ openings: coin toss + kickoff
+// introFrame(op, el) paints the opening at el seconds on the current field context (live canvas or the 1080p
+// one), introCaption(op, el) words the LAST PLAY bar and introLen(op) is its length in seconds.
+const OPEN = new Map((D.openings || []).map(o => [o.before_play, o])), COIN_S = 2.7, KICK_S = 2.4, CATCH = 0.60, KICK_ORANGE = "#FF8A1F";
+const introLen = op => (op.kind === "coin_toss" ? COIN_S : 0) + KICK_S;
+function coin(x, y, s, face, R){                           // s: cos of the spin about the vertical axis
+  const w = Math.max(0.06, Math.abs(s)), edge = R * 0.16 * Math.sqrt(Math.max(0, 1 - s * s));
+  ctx.save(); ctx.translate(x, y);
+  ctx.fillStyle = "#8A6414"; ctx.beginPath(); ctx.ellipse(edge, 0, R * w, R, 0, 0, Math.PI * 2); ctx.fill();   // rim thickness
+  ctx.fillRect(0, -R * 0.98, edge, R * 1.96);
+  const g = ctx.createLinearGradient(0, -R, 0, R); g.addColorStop(0, "#FFF1B8"); g.addColorStop(0.45, "#F2C14E"); g.addColorStop(1, "#A87716");
+  ctx.scale(w, 1); ctx.beginPath(); ctx.arc(0, 0, R, 0, Math.PI * 2); ctx.fillStyle = g; ctx.fill();          // gold border
+  ctx.beginPath(); ctx.arc(0, 0, R * 0.84, 0, Math.PI * 2); ctx.fillStyle = "#10151F"; ctx.fill();
+  if (logos[face]) { ctx.imageSmoothingQuality = "high"; ctx.drawImage(R > 48 ? logos[face] : minis[face], -R * 0.62, -R * 0.62, R * 1.24, R * 1.24); }
+  else { ctx.beginPath(); ctx.arc(0, 0, R * 0.78, 0, Math.PI * 2); ctx.fillStyle = shade(col[face][0], 0.9); ctx.fill();
+    ctx.font = `700 ${Math.round(R * 0.8)}px ${TEKO}`; ctx.fillStyle = "#fff"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(abbr[face], 0, R * 0.07); }
+  ctx.restore();
+}
+function coinFrame(op, u){                                 // u in [0, 1]
+  drawField(null);
+  for (const [s, d] of [["away", -1], ["home", 1]]) for (const y of [21, 26.65, 32.3]) dot(50 + d * 12, y, jersey[s], 7);   // captains
+  const k = seg(u, 0.18, 0.55), q = proj(50, 26.65), R = 30 * q[2], up = arc(k) * Math.min(110, (q[1] - TOP) * 0.6);
+  const turns = 5 * 2 * Math.PI + (op.winner === "home" ? Math.PI : 0), s = Math.cos(turns * k);
+  ctx.beginPath(); ctx.ellipse(q[0], q[1] + R * 1.05, R * (1 - up / 260), R * 0.22 * (1 - up / 260), 0, 0, Math.PI * 2); ctx.fillStyle = "rgba(0,0,0,0.5)"; ctx.fill();
+  coin(q[0], q[1] - up, s, s >= 0 ? "away" : "home", R);
+}
+// 11 v 11 on the current kickoff rules: kicker at his 35, ten cover men on the receivers' 40, the return
+// team's nine blockers in the 30-35 set-up zone and two returners in the landing zone
+function kickFormation(op){
+  const dir = op.kicking === "away" ? 1 : -1, K = op.kick_x, k = [{x: K - dir * 8, y: 24.5, role: "K"}], r = [];
+  for (const y of [4, 9, 14, 19, 24, 29.3, 34.3, 39.3, 44.3, 49.3]) k.push({x: K + dir * 25, y, role: "COV"});
+  for (const y of [5, 12, 19, 26.65, 34.3, 41.3, 48.3]) r.push({x: K + dir * 30, y, role: "BLK"});
+  for (const y of [17, 36.3]) r.push({x: K + dir * 34, y, role: "BLK"});
+  r.push({x: op.catch_x, y: 22, role: "RET"}); r.push({x: op.catch_x - dir * 4, y: 36, role: "RET2"});
+  return {k, r, dir};
+}
+function kickFrame(op, u){
+  drawField(null);
+  const f = kickFormation(op), dir = f.dir, tee = [op.kick_x, 26.65], KICK = 0.22;
+  yline(op.kick_x, "#3D8BFF", 3, true);
+  const catchP = [op.catch_x, 24], endP = [op.start_x, 30], fly = seg(u, KICK, CATCH), run = ease(seg(u, CATCH + 0.02, 0.96));
+  const carrier = lp(catchP, endP, run), kicked = u >= KICK, caught = u >= CATCH, all = [];
+  for (const z of f.k) {
+    let q = [z.x, z.y];
+    if (z.role === "K") q = kicked ? [tee[0] + dir * 5 * seg(u, KICK, 0.6), tee[1]] : lp(q, [tee[0] - dir * 0.8, tee[1] - 0.6], Math.pow(seg(u, 0.03, KICK), 1.3));
+    else q = lp(q, [carrier[0] - dir * 2, carrier[1] + (z.y - carrier[1]) * 0.35], 0.8 * run);                 // cover men wait for the catch
+    all.push([q, jersey[op.kicking]]);
+  }
+  for (const z of f.r) {
+    let q = [z.x, z.y];
+    if (z.role === "RET") q = caught ? carrier : lp(q, catchP, ease(seg(u, KICK, CATCH - 0.04)));
+    else if (z.role === "RET2") q = lp(q, [carrier[0] - dir * 3, carrier[1] + 6], 0.7 * run);
+    else q = lp(q, [z.x - dir * 3, z.y + (endP[1] - z.y) * 0.15], run);
+    all.push([q, jersey[op.receiving]]);
+  }
+  if (kicked && !caught) stroke([tee, lp(tee, catchP, fly)], "rgba(255,255,255,0.92)", 2, [6, 6]);
+  if (caught) stroke([catchP, carrier], "#FFD43B", 3);
+  all.sort((a, b) => a[0][1] - b[0][1]).forEach(([q, c]) => dot(q[0], q[1], c, 7));
+  const at = z => [...lp(tee, catchP, z), arc(z) * 12 * 0.6];
+  if (!kicked) putBall([tee[0], tee[1], 0], [tee, [tee[0] + dir, tee[1]]], false, false);
+  else if (!caught) { const b = lp(tee, catchP, fly); putBall([b[0], b[1], arc(fly) * 12], [at(fly - 0.02), at(fly + 0.02)], true, false); }
+  else putBall([carrier[0], carrier[1], 0.5], [catchP, endP], false, true);
+}
+function introFrame(op, el){
+  const c = op.kind === "coin_toss" ? COIN_S : 0;
+  if (el < c) coinFrame(op, clamp01(el / c)); else kickFrame(op, clamp01((el - c) / KICK_S));
+}
+function introCaption(op, el){                             // LAST PLAY bar during the opening
+  const c = op.kind === "coin_toss" ? COIN_S : 0, u = el < c ? el / c : (el - c) / KICK_S;
+  if (el < c) return {badge: "LAST PLAY", text: op.coin_captions[u < 0.18 ? 0 : u < 0.55 ? 1 : u < 0.8 ? 2 : 3]};
+  return {badge: "KICKOFF", color: KICK_ORANGE, text: op.kickoff_captions[u < CATCH ? 0 : 1]};
+}
+function setCaption(cap){                                  // LAST PLAY bar of the live view (null: back to plays)
+  $("lp").textContent = cap ? cap.badge : "LAST PLAY"; $("lp").style.background = cap && cap.color ? cap.color : "";
+  if (!cap) return;
+  $("dd").textContent = "\u00a0"; $("desc").textContent = cap.text;         // nbsp: the bar keeps its height
+  const p = P[cur], live = cap.badge === "KICKOFF";                      // no possession dot before the toss is decided
+  $("aPoss").classList.toggle("on", live && p.possession === "away"); $("hPoss").classList.toggle("on", live && p.possession === "home");
+}
+
 // ------------------------------------------------------------------ results shown after play i
 // (i = -1: kickoff state). During an animation they still show the previous play, so a catch or a
 // score is not given away before it happens.
@@ -679,17 +763,23 @@ function show(i, t){
   $("aPoss").classList.toggle("on", p.possession === "away"); $("hPoss").classList.toggle("on", p.possession === "home");
   setClock(p, done);
   const dd = $("dd"); dd.textContent = ddText(p); dd.style.color = accent[p.possession];
-  $("desc").textContent = p.description;
+  setCaption(null); $("desc").textContent = p.description;
   results(done ? cur : cur - 1);
   frame(p, t == null ? 1 : t);
 }
 
 // ------------------------------------------------------------------ playback
-let cur = 0, playing = false, t0 = 0, speed = 1, settled = false;
+let cur = 0, playing = false, t0 = 0, speed = 1, settled = false, opened = -1;   // opened: play whose opening was shown
 const DUR = 2600, slider = $("slider"); slider.max = Math.max(N - 1, 0);
 function loop(ts){
   if (!playing) return;
   if (!t0) t0 = ts;
+  const op = OPEN.get(cur);
+  if (op && opened !== cur) {                              // coin toss / kickoff before this snap
+    const el = (ts - t0) * speed / 1000;
+    if (el < introLen(op)) { introFrame(op, el); setCaption(introCaption(op, el)); } else { opened = cur; t0 = 0; show(cur, 0); }
+    requestAnimationFrame(loop); return;
+  }
   const t = Math.min(1, Math.max(0, (ts - t0) * speed / DUR));
   frame(P[cur], t);
   if (t >= 1) {
@@ -703,7 +793,7 @@ function setPlaying(v){ const was = playing; playing = v && N > 0 && !rec; settl
   if (was && !playing) show(cur);                    // paused mid-play: jump to the play's result
   $("play").innerHTML = playing ? "&#9208;" : "&#9654;";
   $("play").setAttribute("aria-label", playing ? "Pause" : "Play");
-  if (playing) { closeOutro(); show(cur >= N - 1 ? 0 : cur, 0); t0 = 0; requestAnimationFrame(loop); } }
+  if (playing) { closeOutro(); opened = -1; show(cur >= N - 1 ? 0 : cur, 0); t0 = 0; requestAnimationFrame(loop); } }
 $("play").onclick = () => setPlaying(!playing);
 $("prev").onclick = () => { setPlaying(false); show(cur - 1); };
 $("next").onclick = () => { setPlaying(false); show(cur + 1); };
@@ -815,33 +905,34 @@ function drawWPC(c, i, x, y, w, h){
     c.rect(gx - 2, top ? y - 10 : Y(0.5), gw + 4, top ? Y(0.5) - y + 10 : h); c.clip(); line(i + 2, accent[s], 2.4); c.restore(); }
   c.save(); c.shadowColor = "#fff"; c.shadowBlur = 12; c.beginPath(); c.arc(X(i + 1), Y(cur), 4.5, 0, Math.PI * 2); c.fillStyle = "#fff"; c.fill(); c.restore();
 }
-function drawTickerC(c, p, x, y, w){
+function drawTickerC(c, p, x, y, w, cap){                 // cap: opening caption instead of the play
   c.font = `600 19px ${INTER}`; const pillW = 104, ddFont = `600 34px ${TEKO}`;
-  c.font = ddFont; const ddw = c.measureText(ddText(p)).width;
+  c.font = ddFont; const down = cap ? "" : ddText(p), ddw = cap ? -16 : c.measureText(down).width;
   const tx = x + 16 + pillW + 14 + ddw + 16, maxW = x + w - 16 - tx;
-  let size = 19, lines; for (; size >= 13; size -= 1) { c.font = `600 ${size}px ${INTER}`; lines = wrap(c, p.description, maxW); if (lines.length <= 2) break; }
+  let size = 19, lines; for (; size >= 13; size -= 1) { c.font = `600 ${size}px ${INTER}`; lines = wrap(c, cap ? cap.text : p.description, maxW); if (lines.length <= 2) break; }
   const lh = size * 1.3, h = Math.max(56, lines.length * lh + 22);
   rr(c, x, y, w, h, 12); c.fillStyle = "#0B0E14"; c.fill(); c.strokeStyle = "rgba(255,255,255,0.07)"; c.stroke();
   c.textBaseline = "middle";
-  rr(c, x + 16, y + h / 2 - 13, pillW, 26, 6); c.fillStyle = "#F2C14E"; c.fill();
-  c.font = `700 12px ${INTER}`; track(c, 2); c.fillStyle = "#0B0F14"; c.textAlign = "center"; c.fillText("LAST PLAY", x + 16 + pillW / 2, y + h / 2 + 1); track(c, 0);
-  c.font = ddFont; c.fillStyle = accent[p.possession]; c.textAlign = "left"; c.fillText(ddText(p), x + 16 + pillW + 14, y + h / 2 + 4);
+  rr(c, x + 16, y + h / 2 - 13, pillW, 26, 6); c.fillStyle = cap && cap.color || "#F2C14E"; c.fill();
+  c.font = `700 12px ${INTER}`; track(c, 2); c.fillStyle = "#0B0F14"; c.textAlign = "center"; c.fillText(cap ? cap.badge : "LAST PLAY", x + 16 + pillW / 2, y + h / 2 + 1); track(c, 0);
+  c.font = ddFont; c.fillStyle = accent[p.possession] || "#fff"; c.textAlign = "left"; c.fillText(down, x + 16 + pillW + 14, y + h / 2 + 4);
   c.font = `600 ${size}px ${INTER}`; c.fillStyle = "#E9EEF5";
   lines.forEach((l, k) => c.fillText(l, tx, y + h / 2 + (k - (lines.length - 1) / 2) * lh));
   return h;
 }
 const FCAN = document.createElement("canvas");
 // draw the field for a w x h design-unit box onto an offscreen canvas of (w*scale) x (h*scale) pixels
-function renderFieldTo(w, h, p, t, scale){
+function renderFieldTo(w, h, p, t, scale, op, el){
   const pw = Math.round(w * scale), ph = Math.round(h * scale);
   if (FCAN.width !== pw || FCAN.height !== ph) { FCAN.width = pw; FCAN.height = ph; }
   const keep = [ctx, CW, CH, TOP, BOT, lastT];
   ctx = FCAN.getContext("2d"); ctx.setTransform(scale, 0, 0, scale, 0, 0); CW = w; CH = h; TOP = Math.max(56, h * 0.1); BOT = h - 24;
-  try { frame(p, t); } finally { [ctx, CW, CH, TOP, BOT, lastT] = keep; }
+  try { if (op) introFrame(op, el); else frame(p, t); } finally { [ctx, CW, CH, TOP, BOT, lastT] = keep; }
   return FCAN;
 }
-function compose(c, i, t, ri){
-  const p = P[i], q = stateAt(ri), done = ri === i;
+function compose(c, i, t, ri, op, el){
+  const cap = op ? introCaption(op, el) : null, q = stateAt(ri), done = ri === i;
+  const p = cap && cap.badge !== "KICKOFF" ? {...P[i], possession: null} : P[i];   // no possession dot before the toss is decided
   c.setTransform(1, 0, 0, 1, 0, 0); c.fillStyle = "#06080C"; c.fillRect(0, 0, c.canvas.width, c.canvas.height);
   c.setTransform(ES, 0, 0, ES, 0, 0);                     // everything below is in 1600x900 design units
   const EW = LW, EH = LH;
@@ -851,9 +942,9 @@ function compose(c, i, t, ri){
   drawBoxC(c, "away", q, M, M, SW, EH - 2 * M); drawBoxC(c, "home", q, EW - M - SW, M, SW, EH - 2 * M);
   drawBugC(c, p, q, EW / 2, M, done);
   drawWPC(c, ri, cx0, 112, cw, 38);
-  const th = drawTickerC(c, p, cx0, 164, cw);
+  const th = drawTickerC(c, p, cx0, 164, cw, cap);
   const fy = 164 + th + 10, fh = EH - M - fy;
-  const fc = renderFieldTo(cw, fh, p, t, ES);
+  const fc = renderFieldTo(cw, fh, p, t, ES, op, el);
   c.save(); rr(c, cx0, fy, cw, fh, 14); c.clip();
   const fg = c.createRadialGradient(cx0 + cw / 2, fy + fh * 0.45, 20, cx0 + cw / 2, fy + fh * 0.45, cw * 0.7);
   fg.addColorStop(0, "#121c19"); fg.addColorStop(1, "#06080a"); c.fillStyle = fg; c.fillRect(cx0, fy, cw, fh);
@@ -892,7 +983,7 @@ async function exportVideo(){
   setPlaying(false);
   const E = document.createElement("canvas"); E.width = EW; E.height = EH;
   const c = E.getContext("2d"), mime = pickMime(), ext = mime.includes("mp4") ? "mp4" : "webm";
-  compose(c, 0, 0, -1);
+  compose(c, 0, 0, -1, OPEN.get(0), 0);
   const stream = E.captureStream(EXPORT_FPS);
   let mr;
   try { mr = new MediaRecorder(stream, mime ? {mimeType: mime, videoBitsPerSecond: EXPORT_BPS} : {videoBitsPerSecond: EXPORT_BPS}); }
@@ -909,7 +1000,7 @@ async function exportVideo(){
     flash(`✅ Video ${r && r.stopping ? "guardado (detenido)" : "listo"}: ${a.download} (${(blob.size / 1048576).toFixed(1)} MB)`); show(cur);
   };
   mr.start(500);
-  const dur = DUR / EXPORT_SPEED, t0rec = performance.now(); let i = 0, start = null, settledE = false, shown = -1, sec = -1;
+  const dur = DUR / EXPORT_SPEED, t0rec = performance.now(); let i = 0, start = null, settledE = false, shown = -1, sec = -1, openedE = -1;
   let outroAt = null;                                     // timestamp the closing sequence started
   const mmss = ms => { const x = Math.floor(ms / 1000); return `${Math.floor(x / 60)}:${String(x % 60).padStart(2, "0")}`; };
   const step = ts => {
@@ -925,8 +1016,16 @@ async function exportVideo(){
       if (oe >= OUTRO_DUR * 1000 + EXPORT_OUTRO_TAIL) { mr.stop(); return; }
       requestAnimationFrame(step); return;
     }
-    const el = ts - start, t = Math.min(1, el / dur);
     if (shown !== i) { shown = i; show(i, 0); }
+    const op = OPEN.get(i);
+    if (op && openedE !== i) {                             // coin toss / kickoff, part of the video
+      const oe = Math.min((ts - start) * EXPORT_SPEED / 1000, introLen(op));
+      if (sec !== now) { sec = now; recUI(true, `⏺ Grabando 1080p (1x)... Kickoff · ${mmss(performance.now() - t0rec)}`); }
+      introFrame(op, oe); setCaption(introCaption(op, oe)); compose(c, i, 0, i - 1, op, oe);
+      if (oe >= introLen(op)) { openedE = i; start = ts; show(i, 0); }
+      requestAnimationFrame(step); return;
+    }
+    const el = ts - start, t = Math.min(1, el / dur);
     if (shown === i && sec !== now) { sec = now; recUI(true, `⏺ Grabando 1080p (1x)... Jugada ${i + 1} / ${N} · ${mmss(performance.now() - t0rec)}`); }
     if (t >= 1 && !settledE) { settledE = true; results(i); setClock(P[i], true); }
     frame(P[i], t);
