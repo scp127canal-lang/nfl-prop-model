@@ -52,8 +52,22 @@ def test_replay_logos_cannot_break_the_canvas_or_the_recording(html):
     load = html.split("function loadLogo(side){", 1)[1].split("const loadLogos", 1)[0]
     assert load.index('img.crossOrigin = "anonymous"') < load.index("img.src =")       # CORS mode set before the request
     assert "img.onerror = done" in load and "setTimeout(done, LOGO_TIMEOUT)" in load
-    assert "getImageData(0, 0, 1, 1)" in html.split("function adoptLogo", 1)[1].split("function loadLogo", 1)[0]
+    adopt = html.split("function adoptLogo", 1)[1].split("function loadLogo", 1)[0]
+    assert adopt.index("cut = trim(big)") < adopt.index("catch (e) { return; }") < adopt.index("logos[side] = big")
+    assert "getImageData(" in html.split("function trim(k){", 1)[1].split("function adoptLogo", 1)[0]
     export = html.split("async function exportVideo(){", 1)[1]
     assert export.index("await loadLogos()") < export.index("new MediaRecorder(")
     assert 'if (!logos[side]) { badge(c, side, x, y, 108); return; }' in html          # FINAL: abbreviation badge
-    assert "if (!logos.home) return;" in html and "MID_ALPHA = 0.20" in html           # midfield: clean turf
+
+
+def test_field_logos_are_painted_on_the_turf_under_lines_and_players(html):
+    assert "EZ_ALPHA = 0.82" in html and "MID_ALPHA = 0.25" in html and "MID_SCALE_Y = 0.65" in html
+    assert "xc < 50 ? -1 : 1, EZ_ALPHA" in html                                        # -90 deg left, +90 deg right
+    field = html.split("function drawField(p){", 1)[1].split("// ---", 1)[0]
+    assert field.index("midLogo();") < field.index("yline(x,") < field.index("endzoneLogo(s, x)")
+    # missing image: clean midfield, abbreviation in the end zone
+    assert "const L = art.home; if (!L) return;" in html and "const L = art[side]; if (!L) return false;" in html
+    assert field.index("if (endzoneLogo(s, x)) continue;") < field.index("ctx.fillText(t, 0, 3)")
+    # live view and 1080p export share the same drawing code: both go through frame() -> drawField()
+    assert "drawField(p);" in html.split("function frame(p, t){", 1)[1][:200]
+    assert "frame(p, t);" in html.split("function renderFieldTo(", 1)[1].split("function compose(", 1)[0]

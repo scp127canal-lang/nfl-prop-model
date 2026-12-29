@@ -28,7 +28,7 @@ Layout (modern sports-broadcast look, Teko for numbers / clock / down & distance
 
 The game data is embedded as JSON; text values are escaped in JS before being written into the DOM.
 Network requests: the Google Fonts stylesheet (system fallbacks if it is blocked) and the two official
-team logos from ESPN's CDN (scorebug, midfield, FINAL screen). Logos are requested with CORS and checked
+team logos from ESPN's CDN (scorebug, both end zones, midfield, FINAL screen). Logos are requested with CORS and checked
 on a scratch canvas before use, so they can never taint the recorded canvas; one that fails or takes
 longer than ``LOGO_TIMEOUT`` leaves the abbreviation look. The export waits for them before recording.
 Embedded with ``st.iframe`` (``streamlit.components.v1.html`` is deprecated in Streamlit 1.67), whose
@@ -296,7 +296,7 @@ const TEKO = `"Teko","Bahnschrift SemiBold Condensed","Arial Narrow",sans-serif`
 // logos[side] is a square canvas once the image is loaded and proven readable, else null: every drawing
 // function then keeps the abbreviation look. Nothing changes while a video is being recorded.
 const LOGO_SRC = { away: D.away_logo, home: D.home_logo }, LOGO_TIMEOUT = 4000, LOGO_PX = 512;
-const logos = { away: null, home: null }, minis = {}, logoJobs = {}, MID = new Map();
+const logos = { away: null, home: null }, minis = {}, art = {}, logoJobs = {}, TURF = new Map();
 // square w x w copy of an image of size iw x ih, halved step by step: one big downscale looks jagged
 function shrink(src, iw, ih, w){
   let m = Math.max(iw, ih), out = src;
@@ -308,14 +308,23 @@ function shrink(src, iw, ih, w){
   } while (m > w);
   return out;
 }
+// the logo without its transparent margins, so every team fills its painted area equally
+function trim(k){
+  const w = k.width, d = k.getContext("2d").getImageData(0, 0, w, w).data; let x0 = w, y0 = w, x1 = -1, y1 = -1;
+  for (let y = 0; y < w; y++) for (let x = 0; x < w; x++) if (d[(y * w + x) * 4 + 3] > 16) {
+    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  if (x1 < 0) return k;
+  const o = document.createElement("canvas"); o.width = x1 - x0 + 1; o.height = y1 - y0 + 1;
+  o.getContext("2d").drawImage(k, -x0, -y0); return o;
+}
 function adoptLogo(side, img){
   if (logos[side] || rec) return;
-  let big, small;
+  let big, small, cut;
   try {
     big = shrink(img, img.naturalWidth, img.naturalHeight, LOGO_PX); small = shrink(big, LOGO_PX, LOGO_PX, 128);
-    small.getContext("2d").getImageData(0, 0, 1, 1);      // throws if the image would taint the video canvas
+    cut = trim(big);                                      // reads pixels: throws if the image would taint the video canvas
   } catch (e) { return; }
-  logos[side] = big; minis[side] = small; MID.clear();
+  logos[side] = big; minis[side] = small; art[side] = cut; TURF.clear();
   const el = $(side[0] + "Logo"); img.alt = ""; el.replaceChildren(img); el.parentElement.classList.add("haslogo");
   if (N && !playing) frame(P[cur], lastT);
   if (outro && outro.done) paintOutro(OUTRO_DUR);
@@ -412,24 +421,44 @@ function goalpost(x){
   ctx.beginPath(); ctx.moveTo(l[0], l[1] - bar); ctx.lineTo(l[0], l[1] - bar - up);
   ctx.moveTo(r[0], r[1] - bar); ctx.lineTo(r[0], r[1] - bar - up); ctx.stroke(); ctx.restore();
 }
-// home logo painted on the turf at the 50: warped row by row with the field's own projection (once per
-// field size, then cached) and laid down at low opacity under the yard lines
-const MID_YDS = 26, MID_ALPHA = 0.20;
-function midLogo(){
-  if (!logos.home) return;
-  const px = ctx.getTransform().a || 1, key = [CW, CH, TOP, BOT, px].map(v => v.toFixed(2)).join();
-  let m = MID.get(key);
+// Logos painted on the turf. The artwork (turned rot quarter-turns) is mapped row by row through proj(), the
+// field's own projection, so its sides converge exactly like the yard lines and the end-zone borders around
+// it (a single affine skew could only match one of the two sides). w x h: size in px on the row through
+// (xc, 26.65). Built once per field size and cached; alpha is applied to the finished picture.
+const EZ_ALPHA = 0.82, EZ_YDS = 8.2, EZ_MAX_RATIO = 2.4, MID_ALPHA = 0.25, MID_YDS = 34, MID_SCALE_Y = 0.65;
+function turfLogo(side, xc, w, h, rot, a){
+  const px = ctx.getTransform().a || 1, key = [side, xc, w, h, CW, CH, TOP, BOT, px].map(v => v.toFixed ? v.toFixed(2) : v).join();
+  let m = TURF.get(key);
   if (!m) {
-    if (MID.size > 3) MID.clear();
-    const y0 = 26.65 - MID_YDS / 2, half = y => proj(50 + MID_YDS / 2, y)[0] - CW / 2;
-    const top = proj(50, y0)[1], h = proj(50, y0 + MID_YDS)[1] - top, w = 2 * half(y0 + MID_YDS);
-    const k = document.createElement("canvas"); k.width = Math.max(1, Math.ceil(w * px)); k.height = Math.max(1, Math.round(h * px));
-    const x = k.getContext("2d"), sh = LOGO_PX / k.height; x.imageSmoothingQuality = "high";
-    for (let r = 0; r < k.height; r++) { const hw = half(y0 + MID_YDS * (r + 0.5) / k.height) * px;
-      x.drawImage(logos.home, 0, r * sh, LOGO_PX, sh, k.width / 2 - hw, r, 2 * hw, 1); }
-    m = {k, x: CW / 2 - w / 2, y: top, w, h}; MID.set(key, m);
+    if (TURF.size > 11) TURF.clear();
+    const L = art[side], turned = rot % 2 !== 0; let src = document.createElement("canvas");
+    src.width = turned ? L.height : L.width; src.height = turned ? L.width : L.height;
+    let x = src.getContext("2d"); x.translate(src.width / 2, src.height / 2); x.rotate(rot * Math.PI / 2);
+    x.drawImage(L, -L.width / 2, -L.height / 2);
+    while (src.width > 2 * w * px && src.height > 2 * h * px) { const k = document.createElement("canvas");   // halve: no jagged edges
+      k.width = Math.ceil(src.width / 2); k.height = Math.ceil(src.height / 2); x = k.getContext("2d"); x.imageSmoothingQuality = "high";
+      x.drawImage(src, 0, 0, k.width, k.height); src = k; }
+    const mid = proj(xc, 26.65), hy = w / mid[3] / 2, top = mid[1] - h / 2, yard = r => (top + r - TOP) / (BOT - TOP) * 53.3;
+    const ends = [yard(0), yard(h)].flatMap(y => [proj(xc - hy, y)[0], proj(xc + hy, y)[0]]), left = Math.min(...ends), wide = Math.max(...ends) - left;
+    const k = document.createElement("canvas"); k.width = Math.max(1, Math.ceil(wide * px)); k.height = Math.max(1, Math.round(h * px));
+    x = k.getContext("2d"); x.imageSmoothingQuality = "high"; const sh = src.height / k.height;
+    for (let r = 0; r < k.height; r++) { const y = yard((r + 0.5) / k.height * h), l = proj(xc - hy, y)[0], e = proj(xc + hy, y)[0];
+      x.drawImage(src, 0, r * sh, src.width, sh, (l - left) * px, r, (e - l) * px, 1); }
+    m = {k, x: left, y: top, w: k.width / px, h}; TURF.set(key, m);
   }
-  ctx.save(); ctx.globalAlpha = MID_ALPHA; ctx.drawImage(m.k, m.x, m.y, m.w, m.h); ctx.restore();
+  ctx.save(); ctx.globalAlpha = a; ctx.drawImage(m.k, m.x, m.y, m.w, m.h); ctx.restore();
+}
+// visitor (left, turned -90 deg) and home (right, +90 deg) logos fill the 10-yard end zones
+function endzoneLogo(side, xc){
+  const L = art[side]; if (!L) return false;
+  const across = EZ_YDS * proj(xc, 26.65)[3], f = Math.min(across / L.height, EZ_MAX_RATIO * across / L.width);
+  turfLogo(side, xc, L.height * f, L.width * f, xc < 50 ? -1 : 1, EZ_ALPHA); return true;
+}
+// home logo at the 50, flattened to MID_SCALE_Y of its height as seen from the stands
+function midLogo(){
+  const L = art.home; if (!L) return;
+  const W = MID_YDS * proj(50, 26.65)[3], f = Math.min(W / L.width, W * 0.9 / L.height);
+  turfLogo("home", 50, L.width * f, L.height * f * MID_SCALE_Y, 0, MID_ALPHA);
 }
 function drawField(p){
   ctx.clearRect(0, 0, CW, CH);
@@ -439,7 +468,7 @@ function drawField(p){
   const c = proj(50, 28), gr = ctx.createRadialGradient(c[0], c[1], 10, c[0], c[1], CW * 0.6);
   gr.addColorStop(0, "rgba(46,74,64,0.55)"); gr.addColorStop(0.5, "rgba(22,35,31,0.25)"); gr.addColorStop(1, "rgba(0,0,0,0.5)");
   ctx.fillStyle = gr; ctx.fillRect(0, 0, CW, CH); ctx.restore();
-  midLogo();
+  midLogo();                                              // under the yard lines and the players
   for (let x = 1; x < 100; x++) if (x % 5) yline(x, "rgba(255,255,255,0.055)", 1);          // faint 1-yard lines
   for (let x = 5; x < 100; x += 5) yline(x, x % 10 ? "rgba(255,255,255,0.26)" : "rgba(255,255,255,0.42)", x === 50 ? 2.2 : x % 10 ? 1.1 : 1.5);
   ctx.strokeStyle = "rgba(255,255,255,0.22)"; ctx.lineWidth = 1;
@@ -452,7 +481,8 @@ function drawField(p){
     for (const yy of [9, 44.3]) { const q = proj(x, yy), fs = Math.round(22 * q[2]);
       ctx.font = `700 ${fs}px ${TEKO}`; ctx.fillStyle = "rgba(255,255,255,0.55)";
       ctx.fillText(String(n), Math.round(q[0]), Math.round(q[1]) + fs * 0.08); } }
-  for (const [x, t, s] of [[-5, D.away, "away"], [105, D.home, "home"]]) { const q = proj(x, 26.65);
+  for (const [x, t, s] of [[-5, D.away, "away"], [105, D.home, "home"]]) { if (endzoneLogo(s, x)) continue;
+    const q = proj(x, 26.65);                              // no logo: abbreviation, as painted text
     ctx.save(); ctx.translate(q[0], q[1]); ctx.rotate(x < 0 ? -Math.PI / 2 : Math.PI / 2);
     ctx.font = `700 ${Math.round(36 * q[2])}px ${TEKO}`; ctx.fillStyle = "rgba(255,255,255,0.9)"; ctx.fillText(t, 0, 3); ctx.restore(); }
   goalpost(-10); goalpost(110);
