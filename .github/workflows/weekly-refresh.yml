@@ -94,7 +94,7 @@ jobs:
       - name: Export deploy DB
         run: >
           python scripts/export_deploy_db.py
-          --keep-from-dst raw_odds,backtest_results,backtest_bets
+          --keep-from-dst raw_odds,odds_snapshots,backtest_results,backtest_bets
 
       - name: Commit and push
         run: |

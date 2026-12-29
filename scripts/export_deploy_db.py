@@ -3,7 +3,7 @@
 Usage
 -----
     python scripts/export_deploy_db.py                      # data/nfl_model.duckdb -> data/deploy_model.duckdb
-    python scripts/export_deploy_db.py --src X.duckdb --dst Y.duckdb --max-mb 40
+    python scripts/export_deploy_db.py --src X.duckdb --dst Y.duckdb --max-mb 65
 
 What is copied
 --------------
@@ -12,7 +12,8 @@ What is copied
   ``td_predictions``, ``rosters`` and ``players`` (the last two feed the entity resolver, rule 4), and
   ``defense_vs_position`` (DvP factors; the slim ``player_weekly`` can't rebuild it),
   ``defense_scheme`` / ``player_scheme`` (pressure and pass-depth profiles, built from ``pbp``), plus
-  ``odds_snapshots`` (one row per selection per Pull Live Odds, for historical CLV; skipped if absent).
+  ``odds_snapshots`` (one row per selection per Pull Live Odds, for historical CLV; skipped if absent)
+  and ``injuries`` (official weekly reports).
   ``player_features`` already carries the roster-only rows (backups / depth players with no recent
   snaps, e.g. a QB2) built by ``player_usage``, so the full active roster reaches the UI selectors.
 * ``depth_charts`` reduced to the latest snapshot per (season, team) — what the app and
@@ -56,11 +57,11 @@ logger = logging.getLogger("export_deploy_db")
 
 DEFAULT_SRC = PROJECT_ROOT / "data" / "nfl_model.duckdb"
 DEFAULT_DST = PROJECT_ROOT / "data" / "deploy_model.duckdb"
-DEFAULT_MAX_MB = 40.0
+DEFAULT_MAX_MB = 65.0
 
 FULL_TABLES = ["team_features", "player_features", "player_id_map", "schedules", "backtest_results",
                "backtest_bets", "raw_odds", "td_predictions", "rosters", "players", "defense_vs_position",
-               "odds_snapshots", "defense_scheme", "player_scheme"]
+               "odds_snapshots", "injuries", "defense_scheme", "player_scheme"]
 REQUIRED_TABLES = {"team_features", "player_features", "schedules"}
 PLAYER_WEEKLY_COLUMNS = ["gsis_id", "player_name", "player_display_name", "position", "team", "game_id",
                          "season", "week", "season_type", "game_date", "targets", "receptions",

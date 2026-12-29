@@ -188,5 +188,5 @@ def test_weekly_workflow_can_push_and_never_touches_the_odds_api():
     assert "pip install -r requirements.txt" in wf and "pytest-asyncio" in wf and "packages.txt" in wf
     push = wf.index("git push")
     assert "git pull --rebase" in wf[:push] and wf.rindex("git pull --rebase", 0, push) > wf.index("git commit")
-    assert "--keep-from-dst raw_odds" in wf
+    assert "--keep-from-dst raw_odds,odds_snapshots," in wf      # CI never pulls odds: both live only in the deploy DB
     assert "ODDS_API_KEY" not in wf.replace("no ODDS_API_KEY", "") and "--live" not in wf.replace("no --live", "")
