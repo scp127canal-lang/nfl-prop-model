@@ -42,6 +42,7 @@ from src.ingestion import odds_client as oc
 from src.ingestion import weather_client as wc
 from src.models import ev_calculator as evc
 from src.models import game_sim as gs
+from src.models import market_lines as ml
 from src.models import parlay as pl
 from src.models import snap_sim as ss
 from src.utils import entity_resolution as er
@@ -519,14 +520,15 @@ def rerun_simulations_callback(spec: dict[str, Any] | None = None) -> None:
 # ======================================================================================
 def latest_odds(con: duckdb.DuckDBPyConnection, include_started: bool = False,
                 now: datetime | None = None) -> pd.DataFrame:
-    """Latest pre-kickoff quote per (event, book, market) from ``raw_odds`` plus ``game_id``."""
+    """Every pre-kickoff quote of the latest pull of each (event, market) from ``raw_odds`` plus ``game_id``. What
+    that pull no longer brings (a book that took its line down, a player out) is gone, not kept from an older one."""
     if not table_exists(con, "raw_odds"):
         return pd.DataFrame()
     now = (now or datetime.now(timezone.utc)).replace(tzinfo=None)
     df = con.execute("""
         SELECT * FROM raw_odds r
         WHERE snapshot_ts_utc < commence_time_utc
-        QUALIFY snapshot_ts_utc = MAX(snapshot_ts_utc) OVER (PARTITION BY event_id, bookmaker_key, market_key)""").df()
+        QUALIFY snapshot_ts_utc = MAX(snapshot_ts_utc) OVER (PARTITION BY event_id, market_key)""").df()
     if df.empty:
         return df
     if not include_started:
@@ -975,11 +977,11 @@ def line_shop_matrix(odds: pd.DataFrame, event_id: str, market_key: str, method:
 # ======================================================================================
 def explorer_games(con: duckdb.DuckDBPyConnection, include_past: bool = False,
                    today: pd.Timestamp | None = None) -> pd.DataFrame:
-    """Games that have player features (simulatable), upcoming first."""
+    """Games that have player features (simulatable), upcoming first, with their current market lines
+    (:func:`market_lines.current_lines`)."""
     today = (today or pd.Timestamp.now()).normalize()
     df = con.execute("""
-        SELECT s.game_id, s.season, s.week, s.game_date, s.home_team, s.away_team, s.home_score,
-               s.spread_line, s.total_line
+        SELECT s.game_id, s.season, s.week, s.game_date, s.home_team, s.away_team, s.home_score
         FROM schedules s WHERE s.game_id IN (SELECT DISTINCT game_id FROM player_features)
            -- unplayed game whose week isn't built yet: simulatable from each team's last available week
            OR (s.home_score IS NULL
@@ -988,6 +990,7 @@ def explorer_games(con: duckdb.DuckDBPyConnection, include_past: bool = False,
                AND EXISTS (SELECT 1 FROM team_features t WHERE t.team = s.home_team AND t.game_date < s.game_date)
                AND EXISTS (SELECT 1 FROM team_features t WHERE t.team = s.away_team AND t.game_date < s.game_date))
         ORDER BY s.game_date, s.game_id""").df()
+    df = df.merge(ml.current_lines(con)[["game_id", "spread_line", "total_line"]], on="game_id", how="left")
     df["game_date"] = pd.to_datetime(df["game_date"])
     if not include_past:
         df = df[df["game_date"] >= today - pd.Timedelta(days=1)]
@@ -1385,8 +1388,19 @@ def estimate_pull_cost(groups: Sequence[str], regions: Sequence[str], max_events
     return max_events * oc.estimate_event_cost(markets, regions) if markets else 0
 
 
+# built from the odds and kept in session_state: the generated infographics and the props chosen for them
+ODDS_SESSION_KEYS = ("prop_cards", "prop_picks", "prop_picks_kept")
+
+
 def _clear_caches() -> None:
+    """New odds: forget every cached read, simulation, replay and generated infographic, so the whole app is
+    rebuilt from them. What does not depend on odds (What-If players, chosen game, injuries) stays, and so do the
+    infographics when the pull failed (the app still asks to redo them if any odds did change)."""
     st.cache_data.clear()
+    if st.session_state.get("pull_error"):
+        return
+    for k in ODDS_SESSION_KEYS:
+        st.session_state.pop(k, None)
 
 
 def pull_live_odds_callback(groups: Sequence[str], regions: Sequence[str], max_events: int,
@@ -1585,8 +1599,9 @@ def cached_snap_game(version: str, game_id: str, scenario: str, random_seed: int
     ``simulate_snap_by_snap`` as a guarantee and for the replay's badge (by name)."""
     sim = cached_simulation(version, game_id, "{}", n_trials, seed, depth, weather)
     with connect() as con:
-        gdate, home, away, spread = con.execute(
-            "SELECT game_date, home_team, away_team, spread_line FROM schedules WHERE game_id = ?", [game_id]).fetchall()[0]
+        gdate, home, away = con.execute(
+            "SELECT game_date, home_team, away_team FROM schedules WHERE game_id = ?", [game_id]).fetchall()[0]
+        spread, _ = ml.current_line(con, game_id)
         model = cached_game_model(version, str(gdate))
         prepared = gs.prepare_game(game_id, con=con, model=model, depth=json.loads(depth), weather=json.loads(weather))
         own, kick_own, kickers = (f(con, [str(away), str(home)], gdate) for f in (ss.punt_returners, ss.kick_return_men, ss.place_kickers))
@@ -1594,7 +1609,7 @@ def cached_snap_game(version: str, game_id: str, scenario: str, random_seed: int
         formations = ss.team_formations(con, game_id, [str(away), str(home)])
         played = ss.season_players(con, game_id, [str(away), str(home)])
     inputs = ss.snap_inputs(prepared, str(away), str(home), sim,
-                            None if spread is None or pd.isna(spread) else float(spread), own, kickers, formations, played, kick_own, official)
+                            spread, own, kickers, formations, played, kick_own, official)
     names = dict(zip(prepared.players["gsis_id"].astype(str), prepared.players["player_name"]))
     out = [names.get(str(x), str(x)) for x in json.loads(excluded)]
     return ss.simulate_snap_by_snap(inputs, seed=int(random_seed) if scenario == "random" else None,

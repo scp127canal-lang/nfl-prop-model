@@ -87,9 +87,10 @@ def fit_lines(lines: Sequence[tuple[str, int]], limit: int = MAX_CHARS) -> str:
 def game_market(odds: pd.DataFrame, game_id: str, method: str = "shin",
                 sharp_priority: Sequence[str] = dv.SHARP_BOOKS, spread_line: float | None = None,
                 total_line: float | None = None) -> dict[str, Any]:
-    """Devigged market of a game: moneyline win probability, main spread and total (the line most books
-    quote). ``spread`` is the home margin the market expects (nflverse sign: + = home favoured). Without
-    odds, the schedule's ``spread_line`` / ``total_line`` are used and there are no market probabilities."""
+    """Devigged market of a game: moneyline win probability and the market's probability at the spread and total.
+    ``spread_line`` / ``total_line`` (``market_lines``: the same the simulation and the replay use) set the lines;
+    without them, the one most books quote. ``spread`` is the home margin the market expects (nflverse sign: + =
+    home favoured). No quote at that line: no market probability for it."""
     num = lambda v: None if v is None or pd.isna(v) else float(v)  # noqa: E731
     out: dict[str, Any] = {"p_home": None, "p_away": None, "spread": num(spread_line), "total": num(total_line),
                            "p_home_cover": None, "p_over": None, "source": None}
@@ -105,10 +106,14 @@ def game_market(odds: pd.DataFrame, game_id: str, method: str = "shin",
         out.update(p_home=float(ml[home]), p_away=float(ml[away]),
                    source=str(fair.loc[fair["market_key"] == "h2h", "fair_source"].iloc[0]))
     sp = fair[(fair["market_key"] == "spreads") & (fair["outcome_name"] == home)].dropna(subset=["outcome_point"])
+    if out["spread"] is not None:
+        sp = sp[sp["outcome_point"] == -out["spread"]]
     if len(sp):
         r = sp.sort_values("n_books", ascending=False).iloc[0]
-        out.update(spread=-float(r["outcome_point"]), p_home_cover=float(r["fair_prob"]))
+        out.update(spread=0.0 - float(r["outcome_point"]), p_home_cover=float(r["fair_prob"]))
     to = fair[(fair["market_key"] == "totals") & (fair["outcome_name"] == "Over")].dropna(subset=["outcome_point"])
+    if out["total"] is not None:
+        to = to[to["outcome_point"] == out["total"]]
     if len(to):
         r = to.sort_values("n_books", ascending=False).iloc[0]
         out.update(total=float(r["outcome_point"]), p_over=float(r["fair_prob"]))

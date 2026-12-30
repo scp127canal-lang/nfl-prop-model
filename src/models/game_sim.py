@@ -105,6 +105,7 @@ from scipy.special import expit, logit
 
 from src.config import resolve_adjustments
 from src.features import team_ratings as _tr
+from src.models.market_lines import current_line
 
 logger = logging.getLogger(__name__)
 
@@ -1881,8 +1882,10 @@ def game_inputs(con: duckdb.DuckDBPyConnection, game_id: str, model: GameModel |
                 kind: str = "ridge", spread: float | None = None, total: float | None = None
                 ) -> tuple[dict[str, TeamParams], GameModel]:
     """Team params for ``game_id``. Model is trained on games strictly before its date (cached).
-    ``spread`` (home expected margin) / ``total`` override the schedule's market lines, e.g. with
-    devigged live odds."""
+    The market lines are the current ones (:func:`market_lines.current_line`: last odds pull, else the schedule);
+    ``spread`` (home expected margin) / ``total`` override them."""
+    now_spread, now_total = current_line(con, game_id)
+    spread, total = now_spread if spread is None else spread, now_total if total is None else total
     gd = build_game_dataset(con)
     rows = gd[gd["game_id"] == game_id].copy()
     if len(rows) < 2:   # this week's team_features not built yet: use each team's last available week

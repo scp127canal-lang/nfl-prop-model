@@ -140,7 +140,7 @@ def _num(v) -> float | None:
 
 
 def total_spread_pill(sim, game: dict | None = None) -> Pill | None:
-    """Market total & spread (schedule lines, home-margin convention) with the model's pace as tooltip
+    """Market total & spread (``game``: current lines of ``state.explorer_games``, home-margin convention) with the model's pace as tooltip
     material; falls back to the model's projected points when the market lines are missing."""
     game = game or {}
     inputs = (getattr(sim, "inputs", {}) or {}) if sim is not None else {}
