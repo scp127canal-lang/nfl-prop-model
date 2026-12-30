@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import io
 import json
+import re
 import socket
 import zipfile
 
@@ -98,13 +99,13 @@ def test_replay_plays_the_openings_live_and_in_the_export(data):
     assert len(payload["plays"]) == len(data.snap.plays)                    # openings are not plays
     html = sr.replay_html(data.snap)
     fn = lambda name: html.split(f"function {name}(", 1)[1].split("\nfunction ", 1)[0]  # noqa: E731
-    assert "introFrame(op, el); setCaption(introCaption(op, el))" in fn("loop")
+    assert "introFrame(op, el); setCaption(introCaption(op, el))" in fn("stage") and "stage(cur, ph)" in fn("loop")
     export = fn("exportVideo")
-    assert "compose(c, i, 0, i - 1, op, oe)" in export
-    assert export.index("compose(c, i, 0, i - 1, op, oe)") < export.index("const el = ts - start")   # before the snap
-    assert "if (op) introFrame(op, el); else frame(p, t);" in fn("renderFieldTo")
+    assert "composeAt(c, i, ph)" in export and "compose(c, i, 0, i - 1, ph.op, ph.ms / 1000)" in fn("composeAt")
+    assert fn("phaseAt").index('"open"') < fn("phaseAt").index('"play"')                            # before the snap
+    assert "if (op) introFrame(op, el); else" in fn("renderFieldTo") and "else frame(p, t);" in fn("renderFieldTo")
     assert 'badge: "KICKOFF", color: KICK_ORANGE' in fn("introCaption")
-    assert "putBall(" in fn("kickFrame") and "arc(fly)" in fn("kickFrame") and "logos[face]" in fn("coin")
+    assert "putBall(" in fn("kickFrame") and "airTrail(at, fly)" in fn("kickFrame") and "logos[face]" in fn("coin")
     form = fn("kickFormation")
     cover, blocks, deep = (len(x.split("]")[0].split(",")) for x in form.split("for (const y of [")[1:4])
     assert (cover + 1, blocks + deep + form.count('role: "RET')) == (11, 11)
@@ -122,8 +123,8 @@ def test_thread_has_six_posts_within_the_limit(which, lang, request):
     assert [p["media"] for p in posts] == ["video", "box_score", None, None, None, None]
     assert [p["kind"] for p in posts] == ["summary", "what_if" if d.out else "typical_box", "pass_rush", "coverage",
                                           "run_defense", "distribution"]
-    assert all(p["text"] and so.tweet_length(p["text"]) <= 280 and "nan" not in p["text"].lower() for p in posts)
-    video = "🎬 En el video:" if lang == "es" else "🎬 In the video:"
+    assert all(p["text"] and so.tweet_length(p["text"]) <= 280 and not re.search(r"\bnan\b", p["text"].lower()) for p in posts)
+    video = "🎬 En la simulación típica: " if lang == "es" else "🎬 In the typical simulation: "
     assert all(video in p["text"] for p in posts[2:5])
     assert f"{N:,}" in posts[0]["text"] and f"{N:,}" in posts[5]["text"]    # the real number of trials
 
@@ -135,11 +136,15 @@ def test_summary_and_distribution_match_the_simulation(data):
     one, six = posts[0]["text"], posts[5]["text"]
     ph = np.mean(m > 0) + np.mean(m == 0) / 2
     fav, p, mk = (data.home, ph, "60%") if ph >= 0.5 else (data.away, 1 - ph, "40%")
-    assert f"Gana {fav}: {100 * p:.0f}% (mercado {mk})" in one
-    assert f"Cubre {data.home} -2.5: {100 * np.mean(m > 2.5):.0f}%" in one
-    assert one.count("•") == 3
+    assert f"{so.team_name(fav)} ganan: {100 * p:.0f}% vs {mk}" in one
+    assert f"{so.team_name(data.home)} cubren -2.5: {100 * np.mean(m > 2.5):.0f}% vs 50%" in one
+    over = np.mean(t[t != 44.5] > 44.5)
+    assert f"{'Over' if over >= 0.5 else 'Under'} 44.5: {100 * max(over, 1 - over):.0f}% vs 50%" in one
+    assert "No todos los juegos muestran ventaja clara" in one and "sims vs. las casas (sin vig): ⬇️" in one
+    english = so.build_thread(data, "en")[0]["text"]
+    assert f"{so.team_name(fav)} win: {100 * p:.0f}% vs {mk}" in english and "Not every game shows a clear edge" in english
     assert f"Partido de 1 posesión: {100 * np.mean(np.abs(m) <= 8):.0f}%" in six
-    assert f"gana por 14+: {100 * np.mean(m >= 14):.0f}%" in six and f"gana por 7+: {100 * np.mean(m <= -7):.0f}%" in six
+    assert f"ganan por 14+: {100 * np.mean(m >= 14):.0f}%" in six and f"ganan por 7+: {100 * np.mean(m <= -7):.0f}%" in six
     assert f"Total típico: {np.median(t):g} puntos" in six
 
 
@@ -148,19 +153,54 @@ def test_video_line_is_the_players_exact_box_score(data):
     b = data.snap.box_score["away"].get(pid) or [0] * 12
     f = dict(zip(ss.BOX_FIELDS, b))
     line = so._video(data, data.away, pid, "receiving", True)
-    assert line.startswith(f"🎬 En el video: {f['rec']} recepci") and f"{f['rec_yds']} yarda" in line and line.endswith(f"y {f['rec_td']} TD")
+    assert line.startswith(f"🎬 En la simulación típica: {f['rec']} recepci") and f"{f['rec_yds']} yarda" in line and line.endswith(f"y {f['rec_td']} TD.")
     qb = so._leader(data, data.away, "pressure")
     sacks = sum(p["play_type"] == "sack" and p["possession"] == "away" for p in data.snap.plays)
     assert so.box_line(data.snap, "away", qb)["sk"] == sacks
 
 
-def test_what_if_post_compares_base_with_the_scenario(what_if):
-    text = so.build_thread(what_if, "es")[1]["text"]
-    who = what_if.name(what_if.out[0])
-    assert f"¿Y si {who} no juega?" in text and "→" in text and "TD" in text
-    imp = gs.what_if_impact(what_if.base, what_if.sim, what_if.out)
-    top = imp[(imp["status"] != "OUT") & (imp["delta_yds"].abs() >= 0.5)].iloc[0]
-    assert f"{top['base_mean']:.0f} → {top['wi_mean']:.0f} yds" in text
+def test_what_if_post_and_card_quote_the_replayed_box_score(what_if, monkeypatch):
+    snap, card = what_if.snap, so.card_data(what_if)
+    assert card["score"] == {"away": snap.away_score, "home": snap.home_score}
+    raw = {pid: dict(zip(ss.BOX_FIELDS, v)) for side in ("away", "home") for pid, v in snap.box_score[side].items()}
+    assert set(card["box"]) == set(raw) and not set(what_if.out) & set(raw)
+    for pid, line in card["box"].items():
+        assert all(type(v) is int for v in line.values()) and {k: line[k] for k in ss.BOX_FIELDS} == raw[pid]
+    drawn, text_fn = [], so.ImageDraw.ImageDraw.text
+    monkeypatch.setattr(so.ImageDraw.ImageDraw, "text", lambda self, xy, t, *a, **k: drawn.append(t) or text_fn(self, xy, t, *a, **k))
+    so.box_score_card(what_if)
+    assert f"Simulated box score · TD% from {N:,} sims" in drawn and "CHANCE TO SCORE A TD" in drawn
+    assert drawn.count(str(snap.away_score)) and drawn.count(str(snap.home_score))
+    cells = [v for side in card["tables"].values() for _, _, rows in side for r in rows for v in r[1:]]
+    assert all(re.fullmatch(r"-?\d+(/\d+)?", v) for v in cells)                              # whole numbers only
+    full = {what_if.name(pid): pid for pid, _ in card["featured"]}
+    bar = drawn[drawn.index("CHANCE TO SCORE A TD"):]
+    assert len(card["tds"]) == 8 and card["featured"]
+    for lang in ("es", "en"):
+        text = so.build_thread(what_if, lang)[1]["text"]
+        assert f"{so.team_name(what_if.away)} {snap.away_score}, {so.team_name(what_if.home)} {snap.home_score}" in text
+        lines = re.findall(r"^• (.+?): (.+)$", text, re.M)
+        assert lines and "→" not in text
+        for name, rest in lines:
+            pid, kind = next((p, k) for p, k in card["featured"] if p == full[name])
+            b, nums = raw[pid], [int(x) for x in re.findall(r"\d+", rest)]
+            keys = {"pressure": ["cmp", "att", "pass_yds", "pass_td", "int"], "receiving": ["rec", "rec_yds", "rec_td"],
+                    "rushing": ["car", "rush_yds", "rush_td"]}[kind]
+            assert nums[:len(keys)] == [abs(b[k]) for k in keys]
+            who = so._initial(what_if.name(pid, short=False))
+            section = {"pressure": "PASSING", "receiving": "RECEIVING", "rushing": "RUSHING"}[kind]
+            row = next(r for side in card["tables"].values() for t_, _, rows in side if t_ == section for r in rows if r[0] == who)
+            assert all(v in "/".join(row).split("/") for v in (str(b[k]) for k in keys))     # the same cells of the card
+            if kind != "pressure":                                                          # and the same chance in its bar
+                assert bar[bar.index(who) + 1] == f"{nums[-1]}%" == so._p((what_if.sim.sample(pid, "anytime_td") >= 1).mean())
+
+
+def test_replay_and_video_carry_no_what_if_badge(what_if):
+    snap = dataclasses.replace(what_if.snap, excluded=["Some Player"])
+    html = sr.replay_html(snap)
+    page = html.split("const D = ", 1)[0] + html.split(";\nconst P", 1)[1]
+    for part in ("What-If", "wibadge", "WIBadge", "Sin: "):
+        assert part not in page, part
 
 
 def test_coverage_shares_only_when_the_database_has_them(data):
@@ -169,15 +209,60 @@ def test_coverage_shares_only_when_the_database_has_them(data):
          "zone_coverage_rate": float("nan")}
     with_s = lambda **k: dataclasses.replace(data, sim=dataclasses.replace(data.sim, scheme={team: {**s, **k}}))  # noqa: E731
     text = so.build_thread(with_s(), "es")[3]["text"]
-    assert "10% más que la liga" in text and "20% menos que la liga" in text and "man /" not in text
-    assert "31% man / 69% zone" in so.build_thread(with_s(man_coverage_rate=0.31, zone_coverage_rate=0.69), "es")[3]["text"]
+    assert "10% más que la liga en corto y 20% menos en profundo" in text and " man y " not in text
+    assert "Juegan 31% man y 69% zona." in so.build_thread(with_s(man_coverage_rate=0.31, zone_coverage_rate=0.69), "es")[3]["text"]
 
 
 def test_thread_still_has_six_posts_without_defense_or_market(data):
     d = dataclasses.replace(data, sim=dataclasses.replace(data.sim, scheme={}), rush_def={}, lines=None,
                             market=so.game_market(pd.DataFrame(), data.game_id))
     posts = so.build_thread(d, "es")
-    assert len(posts) == 6 and "mercado" not in posts[0]["text"] and all("Mediana de" in p["text"] for p in posts[2:5])
+    assert len(posts) == 6 and " vs" not in posts[0]["text"] and all("Mediana de" in p["text"] for p in posts[2:5])
+
+
+def test_posts_name_teams_by_their_nickname_and_tell_the_recent_form(data, what_if):
+    real = lambda d, a, h: dataclasses.replace(d, away=a, home=h, **{  # noqa: E731
+        k: dataclasses.replace(s, teams={a: s.teams[d.away], h: s.teams[d.home]}, scheme={}, players=s.players.replace({"team": {d.away: a, d.home: h}}))
+        for k, s in (("base", d.base), ("sim", d.sim))}, rush_def={h: {"games": 10, "ypc": 4.9, "league": 4.2}})
+    for d in (real(data, "BAL", "CIN"), real(what_if, "CIN", "BAL")):
+        pid = so._leader(d, d.away, "rushing")
+        d.history = {(pid, "rush_yds"): [80, 10, 60, 70, 20, 30, 90, 40, 45, 50, 999]}
+        d.lines = pd.DataFrame([{"gsis_id": pid, "stat": "rush_yds", "line": 44.5, "market_prob": 0.5, "book": "x"}])
+        for lang, form in (("es", "superó 44.5 yds por tierra en 6 de sus últimos 10 partidos"), ("en", "topped 44.5 rushing yards in 6 of the last 10 games")):
+            posts = [p["text"] for p in so.build_thread(d, lang)]
+            assert not re.search(r"\b(BAL|CIN)\b", "\n".join(posts))
+            assert "Bengals" in posts[0] and "Ravens" in posts[0] and form in posts[4] and d.name(pid) in posts[4]
+            assert all(so.tweet_length(p) <= 280 for p in posts)
+
+
+def test_posted_props_need_a_realistic_edge_and_a_defense_that_backs_them(data):
+    pid = data.lines["gsis_id"].iloc[0]
+    x = data.sim.sample(pid, "reception_yds")
+    line = float(np.floor(np.median(x))) + 0.5
+    over = float((x > line).mean())
+    def picks(market, lean):
+        lines = pd.DataFrame([{"gsis_id": pid, "stat": "reception_yds", "line": line, "market_prob": market, "book": "x"}])
+        return [(p["side"], round(p["prob"] - p["market"], 3)) for p in so.top_props(data.sim, lines, {(pid, "reception_yds"): lean})]
+    assert picks(over - 0.06, "over") == [("O", 0.06)] and picks(over + 0.06, "under") == [("U", pytest.approx(0.06, abs=0.002))]
+    assert not picks(over - 0.12, "over") and not picks(over - 0.02, "over")         # unreal, and no edge
+    assert not picks(over - 0.06, "under") and not picks(over - 0.06, "mixed") and not picks(over - 0.06, "neutral")
+    lo, hi = so.PUBLISH_EDGE_PCT
+    assert (lo, hi) == (3.5, 9.5) and [so.in_publish_band(e) for e in (3.49, 3.5, 9.5, 9.51)] == [False, True, True, False]
+
+
+def test_matchup_lean_reads_the_defense(monkeypatch):
+    import duckdb
+    m = duckdb.connect()
+    m.execute("CREATE TABLE defense_vs_position AS SELECT 'g' AS game_id, 'CIN' AS team, 1.0 AS dvp_qb_pass_ratio, 1.10 AS dvp_wr_rec_ratio, "
+              "1.0 AS dvp_te_rec_ratio, 1.0 AS dvp_rb_rush_ratio")
+    m.execute("CREATE TABLE defense_scheme AS SELECT 'g' AS game_id, 'CIN' AS team, 0.20 AS hit_sack_rate, 0.15 AS league_hit_sack_rate")
+    rel = {}
+    monkeypatch.setattr(so, "allowed_to_position", lambda *a: pd.DataFrame({"ratio": rel}))
+    lean = lambda stat, pos, r: (rel.clear(), rel.update(CIN=r), so.matchup_lean(m, stat, pos, "CIN", "g"))[-1]  # noqa: E731
+    assert lean("receptions", "WR", 1.21) == "over" and lean("receptions", "WR", 0.8) == "mixed" and lean("receptions", "WR", 1.0) == "over"
+    assert lean("receptions", "TE", 1.02) == "neutral" and lean("rush_attempts", "RB", 0.7) == "under"
+    assert lean("pass_yds", "QB", 1.0) == "under" and lean("pass_yds", "QB", 1.2) == "mixed"          # 33% more pressure
+    assert lean("pass_interceptions", "QB", 1.2) == "over" and lean("pass_attempts", "QB", 1.0) == "neutral"
 
 
 def test_rush_defense_is_point_in_time(con, data):
@@ -369,3 +454,294 @@ def test_upload_uses_the_v2_chunked_endpoints_signed_with_oauth1(tmp_path, monke
                                                           ("POST", f"{base}/77/append"), ("POST", f"{base}/77/finalize"),
                                                           ("GET", base), ("GET", base)]
     assert json.loads(sent[0][2]) == {"media_type": "video/webm", "total_bytes": px.CHUNK + 5, "media_category": "tweet_video"}
+
+
+# ======================================================================================
+# Pace and phone-size type of the replay
+# ======================================================================================
+def test_openings_run_at_broadcast_pace(data):
+    html = sr.replay_html(data.snap)
+    num = lambda name: float(re.search(rf"\b{name} = ([\d.]+)", html).group(1))  # noqa: E731
+    assert 5.5 <= num("COIN_S") <= 6.0 and "Math.min(3, Math.floor(u * 4))" in html      # four equal captions
+    assert (num("FORM_S"), num("FLY_S"), num("RUN_S")) == (1.0, 1.8, 1.8)
+    assert "KICK_S = FORM_S + FLY_S + RUN_S + 0.2;" in html
+
+
+def test_replay_type_is_legible_on_a_phone(data):
+    html = sr.replay_html(data.snap)
+    scale = 1920 / 1600                                              # design units -> 1080p pixels
+    css = lambda sel: float(re.search(rf"\n{re.escape(sel)} {{[^}}]*?font-size:([\d.]+)px", html).group(1))  # noqa: E731
+    assert css("#lp") >= 26 and css("#dd") >= 26 and 17 <= css("#desc") <= 19
+    assert "--fs:16px" in html
+    pt = float(re.search(r"BOX_PT = ([\d.]+)", html).group(1)) * scale
+    assert 22 <= pt - scale and pt <= 26
+    ticker = html.split("function drawTickerC(", 1)[1].split("\nconst FCAN", 1)[0]
+    assert 26 <= float(re.search(r"size = ([\d.]+)", ticker).group(1)) * scale <= 28
+    assert 38 <= float(re.search(r"700 (\d+)px \$\{TEKO\}`; track", ticker).group(1)) * scale <= 42
+    assert "…" not in ticker and "fit(" not in ticker                 # the description is never cut
+
+
+# ======================================================================================
+# Floating layout of the replay
+# ======================================================================================
+def test_field_is_wide_and_the_cards_float_over_it(data):
+    html = sr.replay_html(data.snap)
+    num = lambda name: float(re.search(rf"\b{name} = ([\d.]+)", html).group(1))  # noqa: E731
+    assert 0.76 <= num("FIELD_W") <= 0.80 and "grid-template-columns" not in html
+    css = html.split("\n.box {", 1)[1].split("}", 1)[0]
+    for part in ("position:absolute", "height:auto", "rgba(11, 15, 23, 0.86)", "1px solid rgba(255,255,255,0.08)", "0 18px 40px rgba(0,0,0,0.65)"):
+        assert part in css, part
+    compose = html.split("function compose(", 1)[1].split("\nfunction ", 1)[0]
+    assert compose.index("renderFieldTo(EW, EH") < compose.index("drawBoxC(c, s, q") < compose.index("drawTickerC(")
+
+
+def test_box_score_headers_carry_the_logo_with_a_badge_fallback(data):
+    html = sr.replay_html(data.snap)
+    assert '$(side[0] + "BoxLogo").replaceChildren(head)' in html                              # live, once the logo is proven readable
+    assert '$(k + "BoxLogo").innerHTML = `<span class="chip"' in html                          # until then / if it fails
+    card = html.split("function drawBoxC(", 1)[1].split("\nfunction ", 1)[0]
+    assert "if (logos[side]) drawLogo(c, side, x + 14 + 17.5, y + 31, 35);" in card and "abbr[side]" in card     # 42 px at 1080p
+    assert "if (logos[side]) drawLogo(c, side, x0 + 21, y, 42); else badge(" in html.split("function outroBox(", 1)[1]
+
+
+def test_box_score_filters(data):
+    html = sr.replay_html(data.snap)
+    assert 'carried = v => g(v,"car") >= 1, caughtOne = v => g(v,"rec") >= 1;' in html and "REC_TOP = 6;" in html
+    live = html.split("function boxData(", 1)[1].split("\nfunction ", 1)[0]
+    final = html.split("function finalRows(", 1)[1].split("\nfunction ", 1)[0]
+    for part in (live, final):                              # same rule in the cards, the video and the closing slide
+        assert "carried," in part and "caughtOne," in part and part.count("REC_TOP") == 1
+
+
+def test_last_play_is_narrated_under_the_field(data):
+    html = sr.replay_html(data.snap)
+    css = html.split("\n#ticker {", 1)[1].split("}", 1)[0]
+    assert "bottom:" in css and "justify-content:center" in css
+    ticker = html.split('<div id="ticker"', 1)[1].split("</div>", 1)[0]
+    assert ticker.index('id="pbar"') < ticker.index('id="dd"') < ticker.index('id="desc"')       # bar, down & distance, text
+    assert '$("pbar").style.background = accent[p.possession];' in html
+    compose = html.split("function compose(", 1)[1].split("\nfunction ", 1)[0]
+    assert "ty = EH - 14 - TICKER_H" in compose and "ty - 16, i, fx)" in compose                        # the turf ends above it
+
+
+def test_cards_stack_name_over_stat_and_the_scorebug_is_bigger(data):
+    html = sr.replay_html(data.snap)
+    for part in (".row .nm { display:block;", ".row .st { display:block;", "BUG = 1.25"):
+        assert part in html, part
+    card = html.split("function drawBoxC(", 1)[1].split("\nfunction ", 1)[0]
+    assert "yy + rh * 0.29" in card and "yy + rh * 0.74" in card
+
+
+def test_field_glows_in_the_home_colour_and_the_coin_is_large(data):
+    html = sr.replay_html(data.snap)
+    assert "lum(col.home[0]) < 0.12 ? accent.home : col.home[0]" in html
+    assert "platform();" in html.split("function drawField(p){", 1)[1][:120]
+    assert "let COIN_R = 75;" in html and "R = COIN_R," in html
+    coin = float(re.search(r"spread\(w, false, (\d+)\)", html).group(1))
+    assert coin * 1920 / 1600 == pytest.approx(115, abs=1)
+
+
+# ======================================================================================
+# Player-prop infographics
+# ======================================================================================
+def _pick(sim, pos="WR", stat="receptions", side="Over", line=3.5):
+    p = sim.players[(sim.players["position"] == pos) & sim.players["active"].astype(bool)]
+    pid = p.sort_values("target_share" if pos != "RB" else "carry_share")["gsis_id"].iloc[-1]
+    return {"gsis_id": pid, "stat": stat, "side": side, "line": line, "american": -110, "book": "draftkings", "fair_prob": 0.5}
+
+
+@pytest.fixture(scope="module")
+def cards(con, data):
+    picks = [_pick(data.sim), _pick(data.sim, "RB", "rush_yds", "Under", 44.5), _pick(data.sim, "TE", "reception_yds", "Over", 8.5),
+             _pick(data.sim, "QB", "pass_yds", "Under", 230)]
+    import duckdb
+    full = duckdb.connect()                                  # the test league has no passing columns: add them
+    for t in ("schedules", "player_weekly", "snap_counts", "injuries"):
+        full.register("t", con.execute(f"SELECT * FROM {t}").df())
+        full.execute(f"CREATE TABLE {t} AS SELECT * FROM t")
+    for c, v in (("passing_yards", 231), ("attempts", 33)):
+        full.execute(f"ALTER TABLE player_weekly ADD COLUMN IF NOT EXISTS {c} DOUBLE")
+        full.execute(f"UPDATE player_weekly SET {c} = {v} WHERE position = 'QB'")
+    return [so.build_prop_card(full, data.sim, p) for p in picks]
+
+
+def _photo(color=(200, 30, 30), alpha=0):
+    im = Image.new("RGBA", (800, 576), (0, 0, 0, alpha))
+    im.paste(color + (255,), (200, 100, 600, 576))
+    b = io.BytesIO()
+    im.save(b, "PNG")
+    return b.getvalue()
+
+
+def test_prop_card_numbers_match_the_simulation_and_the_games(con, data, cards):
+    c = cards[0]
+    x = data.sim.get(c.gsis_id, "receptions")
+    assert c.prob() == pytest.approx((x > 3.5).mean()) and c.break_even == pytest.approx(110 / 210)
+    assert [ln for ln, _ in c.ladder()] == [1.5, 2.5, 3.5, 4.5] and dict(c.ladder())[3.5] == c.prob()
+    assert [ln for ln, _ in cards[1].ladder()] == [34.5, 39.5, 44.5, 49.5]
+    assert [ln for ln, _ in cards[2].ladder()] == [3.5, 8.5, 13.5, 18.5]          # no negative lines
+    push = cards[3]                                                               # whole-number line
+    assert push.prob() == pytest.approx((push.samples < 230).mean())
+    day = con.execute("SELECT game_date FROM schedules WHERE game_id = ?", [data.game_id]).fetchone()[0]
+    for k in cards:
+        h = k.history
+        assert len(h) and (pd.to_datetime(h["date"]) < pd.Timestamp(day)).all() and h["date"].is_monotonic_decreasing   # rule 3
+        assert len(k.metrics) == 2 and len(k.context) == 2 and k.headline and set(k.outs) <= {data.away, data.home}      # + the injury / weather row
+        assert all(m.amount >= 0 and m.base > 0 and m.base_label.split(":")[0] in ("NFL avg", "Season avg", "Career avg") for m in k.metrics)
+    real = con.execute("SELECT receptions FROM player_weekly WHERE gsis_id = ? AND game_id = ?", [c.gsis_id, c.history["game_id"][0]]).fetchone()
+    assert c.history["value"][0] == real[0]
+    with pytest.raises(ValueError):
+        so.build_prop_card(con, data.sim, _pick(data.sim) | {"stat": "reception_longest"})
+
+
+def test_card_headline_says_when_the_defense_leans_against_the_pick(con, data):
+    p = _pick(data.sim, "RB", "rush_yds", "Over", 44.5)
+    sides = {s: so.build_prop_card(con, data.sim, p | {"side": s}) for s in ("Over", "Under")}
+    team = str(data.sim.players.set_index("gsis_id").loc[p["gsis_id"], "team"])
+    lean = so.matchup_lean(con, "rush_yds", "RB", data.home if team == data.away else data.away, data.game_id)
+    against = {s: "leans against this pick" in c.headline for s, c in sides.items()}
+    assert sum(against.values()) == (lean != "neutral") and (lean in ("neutral", "mixed") or not against[lean.title()])
+
+
+def test_role_without_the_absent_teammate(data, con):
+    p = data.sim.players
+    mate = p[(p["position"] == "WR") & (p["team"] == data.away)].sort_values("target_share").iloc[-1]
+    me = p[(p["position"] == "WR") & (p["team"] == data.away) & (p["gsis_id"] != mate["gsis_id"])].iloc[0]["gsis_id"]
+    players = p.assign(target_share_ewm5=0.2)
+    sim = dataclasses.replace(data.sim, players=players)
+    hist = so.prop_history(con, me, "receptions", data.game_id)
+    his = so.prop_history(con, mate["gsis_id"], "receptions", data.game_id)["game_id"].tolist()
+    season = pd.concat([hist.assign(game_id=his[:1]) if len(hist) == 1 else hist.head(3).assign(game_id=[his[0], "x1", "x2"])])
+    name, games = so.games_without_teammate(con, sim, season, me, "targets", [mate["gsis_id"]])
+    assert name == ss.short_name(mate["player_name"]) and games["game_id"].tolist() == ["x1", "x2"]
+    assert so.games_without_teammate(con, sim, season, me, "targets", []) is None
+
+
+def test_games_without_a_stat_row_count_as_zero(con, cards):
+    import duckdb
+    c = cards[0]
+    gone = c.history["game_id"][1]
+    m = duckdb.connect()
+    m.register("s", con.execute("SELECT * FROM schedules").df())
+    m.register("w", con.execute("SELECT * FROM player_weekly").df())
+    m.execute("CREATE TABLE schedules AS SELECT * FROM s")
+    m.execute("CREATE TABLE player_weekly AS SELECT * FROM w WHERE NOT (gsis_id = ? AND game_id = ?)", [c.gsis_id, gone])
+    assert gone not in set(so.prop_history(m, c.gsis_id, "receptions", c.game_id)["game_id"])
+    m.execute("CREATE TABLE skill_games AS SELECT gsis_id, game_id, team FROM w WHERE gsis_id = ?", [c.gsis_id])
+    h = so.prop_history(m, c.gsis_id, "receptions", c.game_id)
+    assert len(h) == len(c.history) and h.set_index("game_id")["value"][gone] == 0
+
+
+def test_prop_infographic_is_a_1080x2280_png(cards):
+    asked = []
+    for i, c in enumerate(cards):
+        c = dataclasses.replace(c, headshots=["https://x/a.png", "https://x/b.png"])
+        def fetch(url, i=i):
+            asked.append(url)
+            return _photo() if i == 0 or url.endswith("b.png") else None if i == 1 else b"broken"
+        for f in (fetch, lambda url: None):                                       # photo, and the fallback without any image
+            png = so.render_prop_infographic_png(c, f)
+            img = Image.open(io.BytesIO(png))
+            img.load()
+            assert (img.format, img.size, png[:8]) == ("PNG", (1080, 2280), b"\x89PNG\r\n\x1a\n") and len(png) < px.MAX_IMAGE_BYTES
+        assert Image.open(io.BytesIO(so.render_prop_infographic_png(c, fetch))).getpixel((900, 380)) == (200, 30, 30)   # the photo
+    assert "https://x/b.png" in asked                                             # second source tried when the first fails
+    rookie = dataclasses.replace(cards[0], history=cards[0].history.iloc[:0], metrics=[], context=[], headline="", player="Mononym")
+    assert Image.open(io.BytesIO(so.render_prop_infographic_png(rookie))).size == (1080, 2280)
+    for t in sr.TEAM_COLORS:
+        assert so._contrast_white(so.prop_colors(t)[0]) >= 3, t                   # white text reads on every header
+
+
+def test_injury_report_lists_who_is_out_by_team(con, data):
+    p = data.sim.players[data.sim.players["active"].astype(bool)].iloc[0]
+    outs, _, known = so.injury_report(con, data.sim, data.game_id, [p["gsis_id"]])
+    assert known and f"{so._initial(p['player_name'])} ({p['position']})" in outs[p["team"]]
+
+
+def test_absences_are_written_in_each_teams_colour(cards):
+    many = [f"P. Playername{i} (WR)" for i in range(12)]
+    c = dataclasses.replace(cards[0], away="PIT", home="CIN", team="CIN", outs={"PIT": many, "CIN": ["J. Mixon (RB)"]}, doubts="Questionable: " + ", ".join(many))
+    zone = (0, 1440, 1080, 1622)                                 # between the context rows and OUR SIMS
+    def colours(card):
+        im = Image.open(io.BytesIO(so.render_prop_infographic_png(card))).convert("RGB")
+        assert im.crop((1034, 1440, 1080, 1622)).getcolors() == [(46 * 182, so._rgb(so.PAGE))]      # nothing runs past the margin
+        assert im.crop((0, 1606, 1080, 1622)).getcolors() == [(1080 * 16, so._rgb(so.PAGE))]        # clear of the next section
+        return {k for _, k in im.crop(zone).getcolors(1 << 20)}
+    pit, cin = (so._rgb(so.ink_on_light(t)) for t in ("PIT", "CIN"))
+    assert pit != cin and {pit, cin} <= colours(c)
+    assert so._rgb(so.SOFT) in colours(dataclasses.replace(c, outs={}, doubts="", injury_report=True))
+    for t in sr.TEAM_COLORS:
+        assert so._contrast_white(so.ink_on_light(t)) >= 3.3, t
+
+
+def test_carousel_tweet_reads_naturally_and_fits(cards):
+    make = lambda name, stat, side, line, odds, fair, p: dataclasses.replace(  # noqa: E731
+        cards[0], player=name, stat=stat, side=side, line=line, american=odds, fair_prob=fair,
+        samples=np.where(np.arange(10_000) < 10_000 * p, line + (1 if side == "Over" else -1), line + (-1 if side == "Over" else 1)))
+    four = [make("Sam Darnold", "pass_completions", "Over", 19.5, -104, .48, .57), make("Trevor Lawrence", "pass_interceptions", "Over", .5, 109, .46, .54),
+            make("Jacory Croskey-Merritt", "rush_attempts", "Under", 14.5, -119, .52, .59), make("Chase Brown", "receptions", "Under", 3.5, -160, .59, .66)]
+    en, es = (so.build_props_carousel_tweet(four, x) for x in ("en", "es"))
+    assert "where our 10,000 sims see real value" in en and "Darnold Over 19.5 completions (-104) — 57% vs 48% implied" in en
+    assert "Croskey-Merritt Under 14.5 rush attempts (-119) — 59% vs 52%" in en
+    assert es.startswith("4 jugadas con valor") and "Darnold Más de 19.5 pases completos (-104) — 57% vs 48% implícito" in es
+    assert "Brown Menos de 3.5 recepciones (-160) — 66% vs 59%" in es
+    two = so.build_props_carousel_tweet(four[:2], "en")                             # room for everything
+    assert "• Trevor Lawrence Over 0.5 INTs (+109) — 54% vs 46% implied" in two and two.endswith("alt lines inside each card 👇")
+    against = so.build_props_carousel_tweet([make("Sam Darnold", "pass_yds", "Over", 219.5, -110, .5, .4)], "en")
+    assert "value" not in against and "40% vs 50% implied" in against               # no claim the numbers do not back
+    for stat in so.PROP_CARD_STATS:
+        for lang in ("es", "en"):
+            for k in (1, 2, 3, 4):
+              for p in (.59, .4):
+                text = so.build_props_carousel_tweet([make("Jacory Croskey-Merritt", stat, "Under", 114.5, -119, .52, p)] * k, lang)
+                assert so.tweet_length(text) <= 280 and "vig" not in text and not re.search(r"\b(comp|rec|att)\b", text)
+
+
+def test_props_pack_is_one_post_with_every_image(cards, tmp_path, capsys):
+    pngs = [so.render_prop_infographic_png(c) for c in cards]
+    for lang in ("es", "en"):
+        assert so.tweet_length(so.build_props_carousel_tweet(cards, lang)) <= so.MAX_CHARS
+    hook = so.build_props_carousel_tweet(cards)
+    assert all(so.ss.short_name(c.player) in hook for c in cards)
+    z = tmp_path / "props.zip"
+    z.write_bytes(so.props_package_zip(cards, pngs, hook))
+    with zipfile.ZipFile(z) as f:
+        names = [n for n in f.namelist() if n.endswith(".png")]
+        assert len(names) == 4 and f.read("tweet.txt").decode() == hook
+        f.extractall(tmp_path / "dir")
+    x = FakeX()
+    assert px.main([str(z)], lambda: pytest.fail("posted in a dry run")) == 0 and all(n in capsys.readouterr().out for n in names[:1])
+    assert px.main([str(z), "--publish"], lambda: x) == 0
+    assert x.posts == [(hook, ["m1", "m2", "m3", "m4"], None)] and [b for *_, b in x.uploads] == pngs
+    assert {(k, m) for k, m, _ in x.uploads} == {("prop", "image/png")}
+    folder = FakeX()
+    assert px.main([str(tmp_path / "dir"), "--publish"], lambda: folder) == 0 and folder.posts == x.posts
+    (tmp_path / "dir" / names[2]).unlink()
+    pkg, png = px.load_package(tmp_path / "dir")
+    _, problems = px.build_plan(pkg, png, None, images=px.load_images(tmp_path / "dir", pkg))
+    assert problems == [f"post 1 needs {names[2]}, missing from the package"]
+    pkg["media"]["props"] = names + ["extra.png"]
+    assert any("1 to 4 images" in p for p in px.build_plan(pkg, None, None, images=dict.fromkeys(pkg["media"]["props"], b"x"))[1])
+    with pytest.raises(ValueError):
+        so.props_package_zip(cards + cards[:1], pngs + pngs[:1], hook)
+
+
+def test_prop_pool_recommends_realistic_edges_with_a_favorable_matchup():
+    row = {"game_id": "g", "game": "A @ B", "market_key": "player_receptions", "outcome_name": "Over", "is_alternate": False, "is_bet": True,
+           "edge_pct": 5.0, "n_books": 6, "hist_games": 20, "manual_depth": False, "line": 3.5, "selection": "P", "best_american": -110,
+           "market_category": "Receptions", "best_book": "x"}
+    rows = [row | {"gsis_id": "a", "selection_key": "a1"}, row | {"gsis_id": "a", "selection_key": "a2", "edge_pct": 9.0, "market_key": "player_reception_yds"},
+            row | {"gsis_id": "b", "selection_key": "b1", "edge_pct": 40.0}, row | {"gsis_id": "c", "selection_key": "c1", "n_books": 1},
+            row | {"gsis_id": "d", "selection_key": "d1", "outcome_name": "Yes", "market_key": "player_anytime_td", "line": np.nan},
+            row | {"gsis_id": "e", "selection_key": "e1", "is_bet": False}, row | {"gsis_id": None, "selection_key": "t", "market_key": "totals"},
+            row | {"gsis_id": "f", "selection_key": "f1", "is_alternate": True}]
+    rows += [row | {"gsis_id": "h", "selection_key": "h1", "edge_pct": 9.6}, row | {"gsis_id": "i", "selection_key": "i1", "edge_pct": 3.4},
+             row | {"gsis_id": "j", "selection_key": "j1", "edge_pct": 8.0, "raw_model_prob": 0.65, "fair_prob": 0.50, "model_prob": 0.58},
+             row | {"gsis_id": "k", "selection_key": "k1", "edge_pct": 8.5}, row | {"gsis_id": "m", "selection_key": "m1", "edge_pct": 8.6}]
+    rows = [r | {"raw_model_prob": r.get("raw_model_prob", 0.5 + r["edge_pct"] / 100), "fair_prob": 0.5, "model_prob": 0.5} for r in rows]
+    lean = lambda g, pid, stat: {"k": "under", "m": "mixed"}.get(pid, "over")  # noqa: E731
+    pool, rec = state.prop_pool(pd.DataFrame(rows), 4, lean)
+    assert rec == ["a2", "d1"]          # h, i: edge out of 3.5-9.5; j: the card would print +15; k, m: the defense does not back it
+    assert set(pool["selection_key"]) == {"a1", "a2", "b1", "c1", "d1", "e1", "h1", "i1", "j1", "k1", "m1"}        # by hand, all of them
+    assert state.prop_pool(pd.DataFrame(rows), 1, lean)[1] == ["a2"] and state.prop_pool(pd.DataFrame(rows))[1] == []
+    assert pool.set_index("selection_key").loc["d1", ["stat", "pick_side", "line"]].tolist() == ["anytime_td", "Over", 0.5]

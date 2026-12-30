@@ -460,8 +460,191 @@ def build_defense_scheme(con: duckdb.DuckDBPyConnection, table: str = SCHEME_TAB
     return len(df)
 
 
+# ======================================================================================
+# Offensive formations & personnel -> DuckDB ``team_formations``
+# ======================================================================================
+# How each offense lines up, by situation, over its last ``FORMATION_WINDOW`` played games (strictly before the
+# game). One row per (game, team, situation):
+#
+# * ``shotgun_rate``: share of its passes and runs from the shotgun (``pbp.shotgun``, pistol included), shrunk by
+#   ``FORMATION_SHRINK`` plays to the league's rate of the previous 365 days;
+# * ``p11 / p12 / p21 / p_empty``: personnel mix, also split by alignment (``*_sg`` shotgun, ``*_uc`` under
+#   center). 12 = one back and 2+ tight ends, 21 = 2+ backs, empty = no back on the field, 11 = the rest.
+#
+# Personnel per play is only in ``participation``, which nflverse publishes with a season of lag (2026: none).
+# ``personnel_source`` says where the mix comes from:
+#   'participation'  the window is covered: the team's own counts, shrunk by ``FORMATION_SHRINK`` plays;
+#   'snap_counts'    the league's mix by situation and alignment (last ``FORMATION_BASE_SEASONS`` seasons with
+#                    data) tilted until its backs and tight ends per play equal the team's real ones in the window.
+#                    Next-game error on 2025 (total variation): 0.154, against 0.142 with the real counts and
+#                    0.203 with the league's mix;
+#   'league'         neither exists: the league's mix.
+# ``pass11_sg`` ...: the league's share of passes from each look, how strongly a formation gives the call away.
+FORMATION_WINDOW = 6
+FORMATION_TABLE = "team_formations"
+FORMATION_SITUATIONS = ("early_down", "third_short", "third_long", "red_zone")
+FORMATION_PACKAGES = ("11", "12", "21", "empty")
+FORMATION_SHRINK = 20.0
+FORMATION_BASE_SEASONS = 3
+FORMATION_MIN_COVERAGE = 0.8
+_LOOKS = ("uc", "sg")                                        # index = pbp.shotgun
+_MEN = [(rb, te) for rb in range(3) for te in range(4)]      # backs (2 = 2+) and tight ends (3 = 3+) on the field
+_FOLD = np.array([3 if rb == 0 else 2 if rb == 2 else 1 if te >= 2 else 0 for rb, te in _MEN])
+
+
+def formation_plays(con: duckdb.DuckDBPyConnection) -> pd.DataFrame:
+    """Passes and runs with a down: team, situation index, shotgun flag, pass flag, index in ``_MEN`` (-1 unknown).
+    Empty when ``pbp`` lacks the columns."""
+    pc, ac = _columns(con, "pbp"), _columns(con, "participation")
+    if not {"shotgun", "down", "ydstogo", "yardline_100", "posteam", "play_type", "qb_dropback"} <= pc:
+        return pd.DataFrame()
+    known = "offense_personnel" in ac
+    no = " ".join(f"AND COALESCE(p.{c}, 0) = 0" for c in ("qb_kneel", "qb_spike") if c in pc)
+    df = con.execute(f"""
+        SELECT s.game_id, s.season, CAST(s.game_date AS DATE) AS game_date, p.posteam AS team,
+               CASE WHEN p.down >= 3 THEN CASE WHEN p.ydstogo <= 3 THEN 1 ELSE 2 END WHEN p.yardline_100 <= 20 THEN 3 ELSE 0 END AS sit,
+               CAST(p.shotgun AS INT) AS sg, CAST(COALESCE(p.qb_dropback, 0) AS INT) AS is_pass,
+               {"a.offense_personnel" if known else "NULL"} AS men
+        FROM pbp p JOIN schedules s ON s.game_id = p.game_id
+        {"LEFT JOIN participation a ON a.game_id = p.game_id AND a.play_id = p.play_id" if known else ""}
+        WHERE p.play_type IN ('pass', 'run') AND p.down IS NOT NULL AND p.shotgun IS NOT NULL AND p.posteam IS NOT NULL {no}""").df()
+    df["game_date"] = pd.to_datetime(df["game_date"])
+
+    def men(text: str) -> int:
+        n = dict.fromkeys(("RB", "FB", "TE", "WR"), 0)
+        for part in str(text).split(","):
+            k = part.split()
+            if len(k) == 2 and k[1] in n and k[0].isdigit():
+                n[k[1]] += int(k[0])
+        rb = n["RB"] + n["FB"]
+        return _MEN.index((min(rb, 2), min(n["TE"], 3))) if 4 <= rb + n["TE"] + n["WR"] <= 6 else -1
+
+    codes = {t: men(t) for t in df["men"].dropna().unique()}
+    df["men"] = df["men"].map(codes).fillna(-1).astype(int)
+    return df
+
+
+def _tilt(base: np.ndarray, weight: np.ndarray, backs: float, ends: float) -> np.ndarray:
+    """``base`` (looks x _MEN, rows sum to 1) reweighted by exp(a x backs + b x tight ends), the same a and b in every
+    row, so that the average over rows (``weight``) has ``backs`` and ``ends`` men per play."""
+    x, goal, ab = np.array(_MEN, float), np.array([backs, ends]), np.zeros(2)
+    for _ in range(60):
+        p = base * np.exp(np.clip(x @ ab, -30, 30))
+        p /= p.sum(1, keepdims=True)
+        m = p @ x
+        gap = goal - weight @ m
+        if np.abs(gap).max() < 1e-4:
+            break
+        cov = np.einsum("r,rk,ki,kj->ij", weight, p, x, x) - np.einsum("r,ri,rj->ij", weight, m, m)
+        ab = np.clip(ab + np.clip(np.linalg.solve(cov + 1e-6 * np.eye(2), gap), -1, 1), -6, 6)
+    return p
+
+
+def compute_team_formations(con: duckdb.DuckDBPyConnection, window: int = FORMATION_WINDOW) -> pd.DataFrame:
+    """One row per (scheduled game, team, situation), upcoming games included; see the block comment above. Games
+    without an earlier season of ``participation`` have no rows."""
+    cols = ["game_id", "game_date", "team", "situation"]
+    plays = formation_plays(con)
+    if plays.empty:
+        return pd.DataFrame(columns=cols)
+    n_sit, n_men = len(FORMATION_SITUATIONS), len(_MEN)
+    seen = plays[plays["men"] >= 0]
+    cube: dict[int, np.ndarray] = {}                         # season -> situation x look x men x (run, pass)
+    for season, d in seen.groupby("season"):
+        c = np.zeros((n_sit, 2, n_men, 2))
+        np.add.at(c, (d["sit"], d["sg"], d["men"], d["is_pass"]), 1)
+        cube[int(season)] = c
+
+    def league(season: int) -> tuple[np.ndarray, np.ndarray] | None:
+        past = [s for s in sorted(cube) if s < season][-FORMATION_BASE_SEASONS:]
+        if not past:
+            return None
+        c = sum(cube[s] for s in past)
+        n = c.sum(3)
+        look = (n.sum(0) + 0.5) / (n.sum(0) + 0.5).sum(1, keepdims=True)
+        base = n + 20 * look                                 # thin cells (3rd & long under center) lean on the look's own mix
+        fold = np.zeros((n_sit, 2, len(FORMATION_PACKAGES), 2))
+        for k, f in enumerate(_FOLD):
+            fold[:, :, f] += c[:, :, k]
+        cell = fold.sum(2)
+        mean = (cell[..., 1] + 1) / (cell.sum(-1) + 2)
+        return base / base.sum(2, keepdims=True), (fold[..., 1] + 50 * mean[..., None]) / (fold.sum(3) + 50)
+
+    # per team: arrays of its played games in order
+    own: dict[str, list[tuple[pd.Timestamp, np.ndarray, np.ndarray, str]]] = {}
+    for (team, date, gid), d in plays.groupby(["team", "game_date", "game_id"]):
+        n, m = np.zeros((n_sit, 2)), np.zeros((n_sit, 2, n_men))
+        np.add.at(n, (d["sit"], d["sg"]), 1)
+        k = d[d["men"] >= 0]
+        np.add.at(m, (k["sit"], k["sg"], k["men"]), 1)
+        own.setdefault(team, []).append((date, n, m, gid))
+    onfield: dict[tuple[str, str], tuple[float, float, float]] = {}
+    sc = _columns(con, "snap_counts")
+    if {"game_id", "team", "position", "offense_snaps", "offense_pct"} <= sc:
+        onfield = {(g, t): (n, rb, te) for g, t, n, rb, te in con.execute("""
+            SELECT game_id, team, MEDIAN(offense_snaps / offense_pct),
+                   SUM(CASE WHEN position IN ('RB', 'FB', 'HB') THEN offense_snaps ELSE 0 END),
+                   SUM(CASE WHEN position = 'TE' THEN offense_snaps ELSE 0 END)
+            FROM snap_counts WHERE offense_snaps > 0 AND offense_pct > 0 GROUP BY ALL""").fetchall()}
+    daily = plays.groupby(["game_date", "sit", "sg"]).size().unstack(["sit", "sg"], fill_value=0)
+    daily = daily.reindex(columns=pd.MultiIndex.from_product([range(n_sit), (0, 1)]), fill_value=0).sort_index()
+    days, total = daily.index.to_numpy(), np.vstack([np.zeros(2 * n_sit), daily.to_numpy(float).cumsum(0)])
+
+    sched = con.execute("""
+        SELECT game_id, season, CAST(game_date AS DATE) AS game_date, home_team AS team FROM schedules WHERE game_date IS NOT NULL
+        UNION ALL SELECT game_id, season, CAST(game_date AS DATE), away_team FROM schedules WHERE game_date IS NOT NULL""").df()
+    sched["game_date"] = pd.to_datetime(sched["game_date"])
+    bases = {int(s): league(int(s)) for s in sched["season"].unique()}
+    out = []
+    for g in sched.sort_values(["game_date", "game_id", "team"]).itertuples():
+        ref = bases[int(g.season)]
+        if ref is None:
+            continue
+        base, passes = ref
+        lo, hi = (np.searchsorted(days, np.datetime64(d), side="left") for d in (g.game_date - pd.Timedelta(days=365), g.game_date))
+        lg = (total[hi] - total[lo]).reshape(n_sit, 2)
+        lg_rate = (lg[:, 1] + 1) / (lg.sum(1) + 2)
+        past = [x for x in own.get(g.team, []) if x[0] < g.game_date][-window:]
+        n = sum((x[1] for x in past), np.zeros((n_sit, 2)))
+        k = sum((x[2] for x in past), np.zeros((n_sit, 2, n_men)))
+        rate = (n[:, 1] + FORMATION_SHRINK * lg_rate) / (n.sum(1) + FORMATION_SHRINK)
+        snaps = np.array([onfield[(x[3], g.team)] for x in past if (x[3], g.team) in onfield]).reshape(-1, 3).sum(0)
+        backs, ends = (snaps[1] / snaps[0], snaps[2] / snaps[0]) if snaps[0] > 0 else (np.nan, np.nan)
+        if past and k.sum() >= FORMATION_MIN_COVERAGE * n.sum():
+            source, mix = "participation", (k + FORMATION_SHRINK * base) / (k.sum(2, keepdims=True) + FORMATION_SHRINK)
+        elif backs + ends > 0:
+            source = "snap_counts"
+            mix = _tilt(base.reshape(-1, n_men), (n / n.sum()).reshape(-1), backs, ends).reshape(base.shape)
+        else:
+            source, mix = "league", base
+        pkg = np.stack([mix[:, :, _FOLD == f].sum(2) for f in range(len(FORMATION_PACKAGES))], axis=2)
+        both = pkg[:, 0] * (1 - rate[:, None]) + pkg[:, 1] * rate[:, None]
+        for i, sit in enumerate(FORMATION_SITUATIONS):
+            row = {"game_id": g.game_id, "game_date": g.game_date, "team": g.team, "situation": sit, "formation_games": len(past),
+                   "plays": n[i].sum(), "shotgun_raw": n[i, 1] / n[i].sum() if n[i].sum() else np.nan,
+                   "league_shotgun_rate": lg_rate[i], "shotgun_rate": rate[i], "personnel_source": source,
+                   "backs_per_play": backs, "tight_ends_per_play": ends}
+            name = lambda f: "_empty" if f == "empty" else f  # noqa: E731
+            row |= {f"p{name(f)}": both[i, j] for j, f in enumerate(FORMATION_PACKAGES)}
+            for a, look in enumerate(_LOOKS):
+                row |= {f"p{name(f)}_{look}": pkg[i, a, j] for j, f in enumerate(FORMATION_PACKAGES)}
+                row |= {f"pass{name(f)}_{look}": passes[i, a, j] for j, f in enumerate(FORMATION_PACKAGES)}
+            out.append(row)
+    return pd.DataFrame(out) if out else pd.DataFrame(columns=cols)
+
+
+def build_team_formations(con: duckdb.DuckDBPyConnection, table: str = FORMATION_TABLE) -> int:
+    df = compute_team_formations(con)
+    df["game_date"] = pd.to_datetime(df["game_date"]).dt.date
+    con.register("_form_df", df)
+    con.execute(f"CREATE OR REPLACE TABLE {table} AS SELECT * FROM _form_df")
+    con.unregister("_form_df")
+    logger.info("Wrote %d rows to %s", len(df), table)
+    return len(df)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Build point-in-time team features, defense vs. position and scheme.")
+    p = argparse.ArgumentParser(description="Build point-in-time team features, defense vs. position, scheme and formations.")
     p.add_argument("--db-path", type=Path, default=DEFAULT_DB_PATH)
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -469,6 +652,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         build_team_features(con)
         build_defense_vs_position(con)
         build_defense_scheme(con)
+        build_team_formations(con)
     return 0
 
 

@@ -1533,21 +1533,51 @@ def cached_simulation(version: str, game_id: str, overrides_json: str, n_trials:
 SNAP_SCENARIOS = {"🎯 Simulación Típica": "typical", "🔀 Simulación Alternativa": "alternative",
                   "🎲 Simulación Aleatoria": "random"}
 SNAP_SCENARIO_HELP = {
-    "typical": "De 50 partidos con la semilla fija sha256(game_id_typical), el más cercano al marcador y volumen "
-               "medianos del Monte Carlo. Siempre es el mismo partido.",
+    "typical": f"Hasta {ss.MEDIAN_CANDIDATES:,} partidos desde la semilla fija sha256(game_id_typical): se queda con el primero que gana el "
+               f"favorito del modelo con el marcador a ±{ss.SCORE_BAND:.0f} puntos y cada titular a ±{ss.YARDS_BAND:.0f} yardas (y ±{ss.PASS_TD_BAND:.0f} TD de pase) "
+               "de su mediana del Monte Carlo. Si ninguno lo cumple, vuelve a sortear el último cuarto de los mejores y, si tampoco, elige el de menor "
+               "desviación máxima. Siempre es el mismo partido.",
     "alternative": "Semilla fija sha256(game_id_alternative): una sorpresa, el underdog gana con un marcador cercano "
                    "al inverso del típico. Siempre es el mismo partido.",
     "random": "Un partido cualquiera de la distribución; «Generar Nueva Aleatoria» sortea otro sin tocar los otros dos.",
 }
 
 
+def official_returners(version: str, game_id: str) -> str:
+    """ESPN's punt / kick returners of an upcoming game's two teams as JSON (part of :func:`cached_snap_game`'s key,
+    so the replay changes when the depth chart does). ``{}`` for played games (today's chart says nothing about
+    them) and when ESPN does not answer; an answer with errors is asked again after ``RETURNERS_RETRY_S``."""
+    teams = upcoming_teams(version, game_id)
+    if not teams:
+        return "{}"
+    res = li.get_live_returners(teams)
+    if res["errors"] and res["fetched_at"] and li.live_enabled():
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(res["fetched_at"])).total_seconds()
+        if age > li.RETURNERS_RETRY_S:
+            li.get_live_returners.clear(teams)
+            res = li.get_live_returners(teams)
+    return json.dumps(res["returners"], sort_keys=True)
+
+
+@st.cache_data(show_spinner=False)
+def upcoming_teams(version: str, game_id: str) -> tuple[str, ...]:
+    """(away, home) while the game has not been played, else ``()``."""
+    with connect() as con:
+        cols = {r[0] for r in con.execute("DESCRIBE schedules").fetchall()}
+        open_ = "home_score IS NULL" if "home_score" in cols else "TRUE"
+        row = con.execute(f"SELECT away_team, home_team FROM schedules WHERE game_id = ? AND {open_}", [game_id]).fetchone()
+    return tuple(map(str, row)) if row else ()
+
+
 @st.cache_data(show_spinner="Simulando el partido jugada por jugada…", max_entries=24)
 def cached_snap_game(version: str, game_id: str, scenario: str, random_seed: int | None, n_trials: int, seed: int,
-                     depth: str = "null", weather: str = "null", excluded: str = "[]") -> ss.SnapGame:
+                     depth: str = "null", weather: str = "null", excluded: str = "[]", returners: str = "{}") -> ss.SnapGame:
     """One snap-by-snap game (``snap_sim``) from the same prepared inputs as the Monte Carlo sim
     (depth overrides and weather included). ``typical`` / ``alternative`` use their fixed
     sha256(game_id) seeds and ignore ``random_seed`` (pass None so the cache key never depends on it);
     ``random`` plays ``random_seed`` (``session_state["snap_random_seed"]``).
+
+    ``returners``: :func:`official_returners`; without them each team's latest in the box scores.
 
     ``excluded`` (JSON list of gsis ids): the What-If players; ``depth`` must already make them
     inactive (:func:`what_if_spec`), so the Monte Carlo run (and with it ``summary_10k``) and the
@@ -1559,8 +1589,12 @@ def cached_snap_game(version: str, game_id: str, scenario: str, random_seed: int
             "SELECT game_date, home_team, away_team, spread_line FROM schedules WHERE game_id = ?", [game_id]).fetchall()[0]
         model = cached_game_model(version, str(gdate))
         prepared = gs.prepare_game(game_id, con=con, model=model, depth=json.loads(depth), weather=json.loads(weather))
+        own, kick_own, kickers = (f(con, [str(away), str(home)], gdate) for f in (ss.punt_returners, ss.kick_return_men, ss.place_kickers))
+        official = ss.official_returners(con, json.loads(returners))
+        formations = ss.team_formations(con, game_id, [str(away), str(home)])
+        played = ss.season_players(con, game_id, [str(away), str(home)])
     inputs = ss.snap_inputs(prepared, str(away), str(home), sim,
-                            None if spread is None or pd.isna(spread) else float(spread))
+                            None if spread is None or pd.isna(spread) else float(spread), own, kickers, formations, played, kick_own, official)
     names = dict(zip(prepared.players["gsis_id"].astype(str), prepared.players["player_name"]))
     out = [names.get(str(x), str(x)) for x in json.loads(excluded)]
     return ss.simulate_snap_by_snap(inputs, seed=int(random_seed) if scenario == "random" else None,
@@ -1744,6 +1778,56 @@ def cached_rush_defense(version: str, game_id: str) -> dict[str, dict[str, float
     from src.app import social_studio
     with connect() as con:
         return social_studio.rush_defense(con, game_id)
+
+
+@st.cache_data(show_spinner=False, max_entries=512)
+def cached_prop_lean(version: str, game_id: str, gsis_id: str, stat: str) -> str:
+    from src.app import social_studio
+    with connect() as con:
+        return social_studio.prop_lean(con, game_id, gsis_id, stat)
+
+
+@st.cache_data(show_spinner=False, max_entries=512)
+def cached_recent_values(version: str, game_id: str, gsis_id: str, stat: str) -> list[float]:
+    """The player's last games before ``game_id`` in ``stat``, newest first."""
+    from src.app import social_studio
+    with connect() as con:
+        return social_studio.prop_history(con, gsis_id, stat, game_id)["value"].head(social_studio.HIT_GAMES).tolist()
+
+
+def prop_pool(evaluated: pd.DataFrame, defaults: int = 4, lean: Callable[[str, str, str], str] | None = None
+              ) -> tuple[pd.DataFrame, list[str]]:
+    """(props the infographics can draw, recommended selection keys). ``evaluated``: ``apply_bankroll`` output.
+
+    The pool holds main lines only, one line per player, market and side (the one most books quote), plus the
+    recommended ones, by edge and one per player: +EV picks under the Auto-Screener's games / books filters whose
+    edge is realistic to post (``PUBLISH_EDGE_PCT``, also for the raw simulated probability the card prints) and
+    whose matchup backs the side. ``lean(game_id, gsis_id, stat)``: ``social_studio.matchup_lean``; without it
+    nothing is recommended. Fewer than ``defaults`` when not enough qualify; the rest stays available by hand."""
+    from src.app import social_studio as so
+    if evaluated.empty:
+        return evaluated.assign(stat=[], pick_side=[], label=[]), []
+    d = evaluated.assign(stat=evaluated["market_key"].map(gs.MARKET_STATS),
+                         pick_side=evaluated["outcome_name"].map({"Over": "Over", "Yes": "Over", "Under": "Under"}))
+    d = d[d["stat"].isin(list(so.PROP_CARD_STATS)) & d["pick_side"].notna() & d["gsis_id"].notna() & ~d["is_alternate"].astype(bool)]
+    d = d.assign(line=d["line"].fillna(0.5)).drop_duplicates("selection_key")
+    rec = filter_evaluated(d, True, include_alternates=False, max_edge_pct=so.PUBLISH_EDGE_PCT[1],
+                           min_hist_games=DEFAULT_MIN_HIST_GAMES, min_books=DEFAULT_MIN_BOOKS)
+    raw = 100 * (rec["raw_model_prob"].fillna(rec["model_prob"]) - rec["fair_prob"]) if "raw_model_prob" in rec else rec["edge_pct"]
+    rec = rec[rec["edge_pct"].map(so.in_publish_band).astype(bool) & raw.map(so.in_publish_band).astype(bool)]
+    keep, seen = [], set()
+    for i, r in rec.sort_values("edge_pct", ascending=False).iterrows():
+        if lean is None or len(keep) >= defaults:
+            break
+        if r["gsis_id"] not in seen and lean(r["game_id"], r["gsis_id"], r["stat"]) == r["pick_side"].lower():
+            keep.append(i)
+            seen.add(r["gsis_id"])
+    rec = rec.loc[keep]
+    main = d.sort_values(["n_books", "edge_pct"], ascending=False).drop_duplicates(["game_id", "gsis_id", "stat", "pick_side"])
+    pool = pd.concat([rec, main]).drop_duplicates("selection_key")
+    pool["label"] = [f"{r.selection} {r.pick_side[0]}{r.line:g} {so.PROP_CARD_STATS[r.stat][1]} ({r.best_american:+.0f}) · {r.game} · "
+                     f"edge {r.edge_pct:+.1f}%" for r in pool.itertuples()]
+    return pool.reset_index(drop=True), rec["selection_key"].tolist()
 
 
 def what_if_lines(main_lines: pd.DataFrame, players: pd.DataFrame) -> dict[str, dict[str, Any]]:

@@ -3,6 +3,8 @@
     python scripts/publish_x_thread.py BAL_at_CIN_thread.zip                       # dry run (default): posts nothing
     python scripts/publish_x_thread.py BAL_at_CIN_thread.zip --video sim.mp4 --publish
 
+    python scripts/publish_x_thread.py props_infographics.zip --publish            # up to 4 prop images in one post
+
 The package is the exported .zip, or a folder / ``thread.json`` with its PNG next to it. The video is
 ``--video`` or, if omitted, ``{away}_at_{home}_sim.mp4`` / ``.webm`` (the replay's download name) next to
 the package. ``--no-video`` publishes without one.
@@ -40,6 +42,7 @@ ENV_KEYS = ("X_API_KEY", "X_API_SECRET", "X_ACCESS_TOKEN", "X_ACCESS_TOKEN_SECRE
 UPLOAD_URL = "https://api.x.com/2/media/upload"
 CHUNK = 4 * 1024 * 1024                     # X accepts up to 8 MB per segment
 VIDEO_TYPES = {".mp4": "video/mp4", ".webm": "video/webm"}
+MAX_IMAGES = 4                              # per post, and never mixed with a video
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 WARN_VIDEO_BYTES = 512 * 1024 * 1024        # X's documented limit for accounts without Premium
 PROCESSING_TIMEOUT = 1800.0
@@ -51,7 +54,7 @@ class PublishError(RuntimeError):
 
 @dataclass
 class Media:
-    kind: str                               # box_score | video
+    kind: str                               # box_score | video | prop
     name: str
     data: bytes | None = None               # small files (PNG) are held in memory
     path: Path | None = None                # videos are streamed from disk
@@ -102,6 +105,21 @@ def load_package(path: Path) -> tuple[dict[str, Any], bytes | None]:
     return pkg, png
 
 
+def load_images(path: Path, pkg: dict[str, Any]) -> dict[str, bytes]:
+    """The prop infographics listed in ``media.props`` (file name -> PNG); a missing one is left out."""
+    names = [Path(str(n)).name for n in (pkg.get("media") or {}).get("props") or []]
+    path = Path(path)
+    if path.is_file() and path.suffix.lower() == ".zip":
+        with zipfile.ZipFile(path) as z:
+            return {n: z.read(n) for n in names if n in z.namelist()}
+    folder = path if path.is_dir() else path.parent
+    return {n: (folder / n).read_bytes() for n in names if (folder / n).is_file()}
+
+
+def _media_list(media: "Media | list[Media] | None") -> "list[Media]":
+    return [] if media is None else media if isinstance(media, list) else [media]
+
+
 def find_video(pkg: dict[str, Any], package_path: Path, video: Path | None) -> Path | None:
     if video is not None:
         if not video.is_file():
@@ -117,12 +135,12 @@ def find_video(pkg: dict[str, Any], package_path: Path, video: Path | None) -> P
     return None
 
 
-def build_plan(pkg: dict[str, Any], png: bytes | None, video: Path | None, allow_no_video: bool = False
-               ) -> tuple[list[tuple[str, Media | None]], list[str]]:
-    """([(text, media)], problems). Any problem blocks ``--publish``."""
+def build_plan(pkg: dict[str, Any], png: bytes | None, video: Path | None, allow_no_video: bool = False,
+               images: dict[str, bytes] | None = None) -> tuple[list[tuple[str, Media | list[Media] | None]], list[str]]:
+    """([(text, media)], problems). ``media`` is a list for a post of prop infographics. Any problem blocks ``--publish``."""
     tweets = pkg.get("tweets") or []
     problems = [] if tweets else ["the package has no posts"]
-    plan: list[tuple[str, Media | None]] = []
+    plan: list[tuple[str, Media | list[Media] | None]] = []
     for i, t in enumerate(tweets, 1):
         text, kind = str(t.get("text") or "").strip(), t.get("media")
         n, media = tweet_length(text), None
@@ -142,6 +160,17 @@ def build_plan(pkg: dict[str, Any], png: bytes | None, video: Path | None, allow
                 media = Media("video", video.name, path=video)
             elif not allow_no_video:
                 problems.append(f"post {i} needs the video: pass --video FILE (or --no-video to publish without it)")
+        elif kind == "props":
+            names = [Path(str(x)).name for x in (pkg.get("media") or {}).get("props") or []]
+            if not 1 <= len(names) <= MAX_IMAGES:
+                problems.append(f"post {i} needs 1 to {MAX_IMAGES} images, the package lists {len(names)}")
+            for name in names:
+                blob = (images or {}).get(name)
+                if blob is None:
+                    problems.append(f"post {i} needs {name}, missing from the package")
+                elif len(blob) > MAX_IMAGE_BYTES:
+                    problems.append(f"{name} is over X's 5 MB image limit")
+            media = [Media("prop", x, data=images[x]) for x in names if x in (images or {})]
         elif kind:
             problems.append(f"post {i} has an unknown media type: {kind}")
         plan.append((text, media))
@@ -220,7 +249,7 @@ def state_path(package_path: Path) -> Path:
     return package_path.with_name(package_path.name + ".posted.json")
 
 
-def publish(plan: Sequence[tuple[str, Media | None]], client: XClient, state: Path,
+def publish(plan: Sequence[tuple[str, Media | list[Media] | None]], client: XClient, state: Path,
             log: Callable[[str], None] = print) -> list[str]:
     """Upload the media still needed, then post the chain. Resumes from ``state`` after a failure."""
     texts = [t for t, _ in plan]
@@ -233,22 +262,22 @@ def publish(plan: Sequence[tuple[str, Media | None]], client: XClient, state: Pa
         if len(done) >= len(plan):
             raise PublishError(f"This package was already published: https://x.com/i/status/{done[0]} (see {state.name})")
         log(f"Resuming: {len(done)} of {len(plan)} posts already published")
-    media_ids: dict[int, str] = {}
-    for i, (_, media) in enumerate(plan):
-        if media is not None and i >= len(done):
+    media_ids: dict[int, list[str]] = {}
+    for i, (_, attached) in enumerate(plan):
+        for media in _media_list(attached) if i >= len(done) else []:
             log(f"Uploading {media.name} ({media.size / 1e6:.1f} MB)")
-            media_ids[i] = client.upload(media)
+            media_ids.setdefault(i, []).append(client.upload(media))
     for i in range(len(done), len(plan)):
-        done.append(client.post(texts[i], [media_ids[i]] if i in media_ids else None, done[-1] if done else None))
+        done.append(client.post(texts[i], media_ids.get(i), done[-1] if done else None))
         state.write_text(json.dumps({"ids": done, "texts": texts[:len(done)]}, ensure_ascii=False, indent=2), encoding="utf-8")
         log(f"Post {i + 1}/{len(plan)} published")
     return done
 
 
-def describe(plan: Sequence[tuple[str, Media | None]]) -> str:
+def describe(plan: Sequence[tuple[str, Media | list[Media] | None]]) -> str:
     parts = []
     for i, (text, media) in enumerate(plan, 1):
-        extra = f"  + {media.name} ({media.size / 1e6:.1f} MB)" if media else ""
+        extra = "".join(f"  + {m.name} ({m.size / 1e6:.1f} MB)" for m in _media_list(media))
         parts.append(f"--- {i}/{len(plan)} [{tweet_length(text)}/{MAX_CHARS}]{extra}\n{text}")
     return "\n\n".join(parts)
 
@@ -268,7 +297,7 @@ def main(argv: Sequence[str] | None = None, client_factory: Callable[[], XClient
     try:
         pkg, png = load_package(args.package)
         video = None if args.no_video else find_video(pkg, args.package, args.video)
-        plan, problems = build_plan(pkg, png, video, allow_no_video=args.no_video)
+        plan, problems = build_plan(pkg, png, video, allow_no_video=args.no_video, images=load_images(args.package, pkg))
         print(describe(plan))
         if video is not None and video.stat().st_size > WARN_VIDEO_BYTES:
             print(f"\nWarning: {video.name} is over 512 MB; X may require a Premium account for it.")

@@ -26,6 +26,13 @@ props are read given that the player plays. Decided on 2026 weeks 1-13 (193 game
 (47): CRPS -0.14% / -0.11%, rushing-yards bias -2.6% -> +0.9% / -6.3% -> -2.2%, rush attempts -5.4% -> -2.0% /
 -8.7% -> -4.6%; MAE +0.2% / +0.4% (the mean MAE rewards a low projection). Extending it to WR / TE hurt
 receptions (+0.8% CRPS), so RB / FB only.
+
+``drop_fillers`` (added 2026-12-29): no RB / WR / TE without an offensive snap this season (deep backups who only
+have a rookie prior; 9% of them took a snap in the game). They exist only in the pool of games not yet played, so
+the stored history cannot test it: each week's pool was rebuilt as of the day before its first game, rosters from
+that day's ``depth_charts``. Change of the CRPS, weeks 4-13 (145 games) / weeks 14-16 (46): total -0.10% [-0.24, +0.05] /
+-0.17% [-0.33, -0.01], rush attempts -0.49% [-0.94, -0.06] / -0.29%; bias rush attempts -4.7% -> -2.8% / -8.2% ->
+-6.8%, receiving yards -6.0% -> -3.5% / -5.2% -> -3.5%. MAE +0.23% / +0.08% (it rewards a low projection).
 """
 
 from __future__ import annotations
@@ -41,6 +48,7 @@ MODEL_ADJUSTMENTS: dict[str, bool] = {
     "missing_starter_penalty": False,  # passing efficiency loss when WR1 / WR2 / TE1 are out (depth mode)
     "scheme_matchup": False,           # opposing pass rush x QB pressure splits, short / deep YPA x target depth
     "availability": True,              # uncertain RBs (Questionable, returning, low snaps) sit in some trials
+    "drop_fillers": True,              # no RB / WR / TE without an offensive snap this season
 }
 
 

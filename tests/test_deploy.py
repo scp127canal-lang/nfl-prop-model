@@ -190,3 +190,16 @@ def test_weekly_workflow_can_push_and_never_touches_the_odds_api():
     assert "git pull --rebase" in wf[:push] and wf.rindex("git pull --rebase", 0, push) > wf.index("git commit")
     assert "--keep-from-dst raw_odds,odds_snapshots," in wf      # CI never pulls odds: both live only in the deploy DB
     assert "ODDS_API_KEY" not in wf.replace("no ODDS_API_KEY", "") and "--live" not in wf.replace("no --live", "")
+
+
+def test_export_carries_who_played_for_the_prop_infographics(tmp_path):
+    src, dst = tmp_path / "full.duckdb", tmp_path / "deploy.duckdb"
+    con = build_db(two_season_league(), src)
+    con.execute("ALTER TABLE snap_counts ADD COLUMN position VARCHAR DEFAULT 'WR'")
+    con.execute("UPDATE snap_counts SET position = 'T' WHERE gsis_id LIKE '%QB%'")
+    con.close()
+    counts = _load_export_module().export(src, dst, max_mb=40)
+    with duckdb.connect(str(dst), read_only=True) as b:
+        assert [r[0] for r in b.execute("DESCRIBE skill_games").fetchall()] == ["gsis_id", "game_id", "team"]
+        assert b.execute("SELECT COUNT(*) FROM skill_games WHERE gsis_id LIKE '%QB%'").fetchone()[0] == 0      # linemen left out
+        assert counts["skill_games"] == b.execute("SELECT COUNT(DISTINCT (gsis_id, game_id)) FROM skill_games").fetchone()[0] > 0

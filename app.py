@@ -366,7 +366,8 @@ def explorer_tab(version: str, settings: state.Settings) -> None:
         st.info("No simulatable games (need `player_features` rows). Run the feature builders, "
                 "or enable *Include past games*.")
         return
-    depth = state.depth_json(state.applied_depth_spec())
+    spec = state.applied_depth_spec()
+    depth = state.depth_json(spec)
     c1, c2 = st.columns(2)
     gid = c1.selectbox("Game", games["game_id"], key="exp_game", on_change=state.sync_snap_from_explorer,
                        format_func=dict(zip(games["game_id"], games["label"])).get)
@@ -379,18 +380,20 @@ def explorer_tab(version: str, settings: state.Settings) -> None:
         ui.match_context_strip(None, weather, game)
         st.warning(str(exc))
         return
-    players = base_sim.players
-    pool = players[players["position"].isin(["QB", "RB", "WR", "TE", "FB"])].copy()
+    pool = state.gs.selectable_players(base_sim.players, (spec or {}).get("inactive", []))
     pool["opp"] = (pool["target_share"] + pool["carry_share"] + pool["is_starting_qb"].astype(float)
                    + pool["active"].astype(float))
     pool = pool.sort_values(["team", "opp"], ascending=[True, False])
 
     def label(r) -> str:
-        tag = "" if r.gsis_id in base_sim.stats else (" · backup QB" if r.position == "QB" and not r.is_out
-                                                      else " · inactive")
+        tag = "" if r.gsis_id in base_sim.stats else " · backup QB"
         return f"{r.player_name} ({r.position}, {r.team}){tag}"
     labels = {r.gsis_id: label(r) for r in pool.itertuples()}
     pid = c2.selectbox("Player", pool["gsis_id"], key="exp_player", format_func=labels.get)
+    out = state.gs.unavailable_players(base_sim.players, set(pool["gsis_id"]))
+    if len(out):
+        st.caption("Fuera de este partido: " + ", ".join(f"{r.player_name} ({r.position}, {r.team})" for r in out.itertuples())
+                   + ". Para simular a alguno, quítalo de **Inactive / Out** en la barra lateral.")
     # context pills right under the selectors (Snap / Usage is appended once overrides are known)
     strip = ui.match_context_strip(base_sim, weather, game)
     # team points come from the sidebar-adjusted base sim (injuries / starting QB / re-run); usage sliders
@@ -409,9 +412,8 @@ def explorer_tab(version: str, settings: state.Settings) -> None:
     player["gsis_id"] = pid
     _team_adjustment_note(base_sim, str(player["team"]), labels)
     if pid not in base_sim.stats:
-        why = ("is a backup QB — pick him under **Starting QB / key replacement** in the sidebar"
-               if player["position"] == "QB" else "is on the **Inactive / Out** list — remove him there")
-        st.info(f"{player['player_name']} {why}, then click **{RERUN_LABEL}**.")
+        st.info(f"{player['player_name']} is a backup QB — pick him under **Starting QB / key replacement** in the "
+                f"sidebar, then click **{RERUN_LABEL}**.")
         return
 
     stats = [s for s in state.STAT_ORDER if s in base_sim.stats[pid]]
@@ -622,6 +624,14 @@ def whatif_tab(version: str, settings: state.Settings) -> None:
               args=(gid, ran), help=f"Abre {SNAP_TAB} con {away} @ {home} simulado sin estos jugadores.")
 
 
+# the replay uses the whole window; only sent while its tab is open, so every other tab keeps the sidebar
+SNAP_FULL_WIDTH_CSS = """<style>
+section[data-testid="stSidebar"] { display: none !important; }
+[data-testid="stExpandSidebarButton"] { display: none !important; }
+[data-testid="stMain"] .block-container { max-width: 100% !important; padding-left: 1.5rem !important; padding-right: 1.5rem !important; }
+</style>"""
+
+
 def snap_tab(version: str, settings: state.Settings) -> None:
     """Broadcast-style replay of one game simulated snap by snap: pick the game and the mode here
     (synced with Player Sim and the What-If tab) and optionally re-simulate it without some players."""
@@ -677,35 +687,116 @@ def snap_tab(version: str, settings: state.Settings) -> None:
                       disabled=not out and not any(st.session_state.get(f"snap_out_{s}_{gid}") for s in ("away", "home")))
     if out:
         spec = state.what_if_spec(base.players, spec, out)
-        st.warning("⚠️ Simulación What-If · Sin: " + ", ".join(f"**{names.at[x, 'player_name']}** "
-                                                               f"({names.at[x, 'position']}, {names.at[x, 'team']})" for x in out))
+        st.caption("Simulación What-If · Sin: " + ", ".join(f"**{names.at[x, 'player_name']}** "
+                                                               f"({names.at[x, 'position']}, {names.at[x, 'team']})" for x in out))      # only here: the player and the video stay clean
     try:
         snap = state.cached_snap_game(version, gid, scenario,
                                       state.snap_random_seed() if scenario == "random" else None,
-                                      settings.n_trials, settings.seed, state.depth_json(spec), wjson, json.dumps(sorted(out)))
+                                      settings.n_trials, settings.seed, state.depth_json(spec), wjson, json.dumps(sorted(out)),
+                                      state.official_returners(version, gid))
     except ValueError as exc:
         st.warning(str(exc))
         return
     snap_ui.render_snap_replay(snap)
     plays = snap.frame()
-    scrimmage = plays[~plays["play_type"].isin(["punt", "field_goal"])]
+    scrimmage = plays[~plays["play_type"].isin(["punt", "field_goal", "extra_point", "penalty"])]
     t = snap.targets
     st.caption(f"Final **{snap.away} {snap.away_score} – {snap.home_score} {snap.home}** · {len(plays)} snaps "
                f"({len(scrimmage)} de scrimmage) · mediana del Monte Carlo {snap.away} {t.get('away_points', 0):.0f} – "
                f"{t.get('home_points', 0):.0f} {snap.home} · {snap.note} · semilla {snap.seed}")
     with st.expander("Play-by-play completo"):
         cols = ["play_id", "quarter", "clock", "possession", "down", "distance", "yard_label", "play_type",
-                "yards_gained", "air_yards", "yac_yards", "description", "away_score", "home_score", "win_prob_away"]
-        st.dataframe(plays[cols], hide_index=True, width="stretch", key="snap_pbp", alt="Jugadas del partido simulado",
+                "yards_gained", "air_yards", "yac_yards", "description", "is_first_down", "is_going_for_it", "penalty_summary", "away_score", "home_score", "win_prob_away"]
+        st.dataframe(plays[cols].astype({"down": "Int64", "distance": "Int64"}), hide_index=True, width="stretch", key="snap_pbp", alt="Jugadas del partido simulado",
                      column_config={"win_prob_away": st.column_config.NumberColumn(f"WP {snap.away}", format="percent")})
 
 
 THREAD_TAB = state.THREAD_TAB
 
 
+THREAD_MODES = ["🧵 Hilo del partido", "🖼️ Infografías de props"]
+
+
+def _generate_prop_cards(version: str, settings: state.Settings, picks: pd.DataFrame, depth: dict | None) -> list[dict]:
+    """Simulate, collect and draw the chosen props (only runs from the button)."""
+    items = []
+    out = list((depth or {}).get("inactive", []))
+    weather = st.session_state.get("weather") or {}
+    for r in picks.itertuples():
+        w = weather.get(r.game_id) or state.game_weather(version, r.game_id)
+        sim = state.cached_simulation(version, r.game_id, "{}", state.WHATIF_TRIALS, settings.seed, state.depth_json(depth),
+                                      state.weather_json(w))
+        try:
+            with state.connect() as con:
+                card = social.build_prop_card(con, sim, {"gsis_id": r.gsis_id, "stat": r.stat, "side": r.pick_side, "line": r.line,
+                                                         "american": r.best_american, "book": r.best_book, "fair_prob": r.fair_prob}, out, w)
+        except ValueError as exc:
+            st.warning(f"{r.selection}: {exc}")
+            continue
+        items.append({"card": card, "png": social.render_prop_infographic_png(card, state.logo_bytes)})
+    return items
+
+
+def props_studio(version: str, settings: state.Settings) -> None:
+    """🖼️ Up to four 1080x2280 prop infographics and the post that carries them."""
+    depth = state.applied_depth_spec()
+    priced, _ = state.cached_price_markets(version, settings.sharp_priority(), settings.devig_method, settings.n_trials,
+                                           settings.seed, False, state.depth_json(depth),
+                                           state.weather_json(st.session_state.get("weather")))
+    pool, recommended = state.prop_pool(state.apply_bankroll(priced, settings), social.MAX_PROP_CARDS,
+                                        lambda *key: state.cached_prop_lean(version, *key))
+    if pool.empty:
+        st.info("Sin props con cuotas para los próximos partidos. Usa **Load cached odds** (0 créditos) o **Pull Live Odds** "
+                "en la barra lateral.")
+        return
+    labels = dict(zip(pool["selection_key"], pool["label"]))
+    if "prop_picks" not in st.session_state:
+        st.session_state["prop_picks"] = st.session_state.get("prop_picks_kept", recommended)
+    st.session_state["prop_picks"] = [k for k in st.session_state["prop_picks"] if k in labels]     # new odds can retire a line
+    picks = st.multiselect(f"Props (hasta {social.MAX_PROP_CARDS})", list(labels), key="prop_picks", format_func=labels.get,
+                           max_selections=social.MAX_PROP_CARDS, placeholder="Busca un jugador…",
+                           help=f"Precargados: edge entre +{social.PUBLISH_EDGE_PCT[0]}% y +{social.PUBLISH_EDGE_PCT[1]}% con el matchup "
+                                "a favor, uno por jugador. Los demás se pueden elegir a mano.")
+    st.session_state["prop_picks_kept"] = picks                # survives switching tabs
+    if len(recommended) < social.MAX_PROP_CARDS:
+        st.caption(f"Hoy {len(recommended)} prop(s) cumplen edge realista y matchup a favor: el resto, a mano.")
+    lang = social.LANGS[st.segmented_control("Idioma del tuit", list(social.LANGS), default="Español", required=True, key="props_lang")]
+    made = [version, picks, state.depth_json(depth), settings.seed]
+    if st.button("🎨 Generar infografías", key="props_make", type="primary", disabled=not picks):
+        rows = pool.set_index("selection_key", drop=False).loc[picks]
+        with st.spinner("Generando infografías…"):
+            st.session_state["prop_cards"] = {"made": made, "items": _generate_prop_cards(version, settings, rows, depth)}
+    got = st.session_state.get("prop_cards")
+    if not got or not got["items"]:
+        return
+    if got["made"] != made:
+        st.warning("La selección, las cuotas o las bajas cambiaron: vuelve a generar las infografías.")
+        return
+    cards, pngs = [x["card"] for x in got["items"]], [x["png"] for x in got["items"]]
+    text = social.build_props_carousel_tweet(cards, lang)
+    key = f"props_hook_{hashlib.sha256((lang + text).encode()).hexdigest()[:12]}"
+    hook = st.text_area("Tuit gancho", text, key=key, height=200)
+    n = social.tweet_length(hook)
+    (st.caption if n <= social.MAX_CHARS else st.error)(f"{n}/{social.MAX_CHARS} caracteres")
+    name = "props_infographics.zip"
+    st.download_button(f"📦 Descargar Pack de {len(cards)} Infografía{'s' if len(cards) > 1 else ''} (.zip) + Tuit Gancho",
+                       social.props_package_zip(cards, pngs, hook, lang), name, "application/zip", key="props_zip", type="primary",
+                       disabled=n > social.MAX_CHARS or not hook.strip())
+    st.caption(f"Publicar: `python scripts/publish_x_thread.py {name}` (simulacro; agrega `--publish` para publicarlo de verdad).")
+    for i, (col, card, png) in enumerate(zip(st.columns(social.MAX_PROP_CARDS), cards, pngs), 1):
+        with col:
+            st.image(png, width="stretch", caption=f"{card.player} · {card.side} {card.line:g} {card.label}",
+                     alt=f"Infografía de {card.player}: {card.side} {card.line:g} {card.label}")
+            st.download_button("⬇️ Descargar PNG", png, social.prop_file(i, card), "image/png", key=f"prop_png_{i}")
+
+
 def thread_tab(version: str, settings: state.Settings) -> None:
-    """📱 Six ready-to-post texts, the box-score card and the package for ``scripts/publish_x_thread.py``."""
+    """📱 The game thread (six posts, box-score card) or the prop infographics, with their packages for
+    ``scripts/publish_x_thread.py``."""
     st.subheader("X / Twitter Thread Studio")
+    if st.segmented_control("Contenido", THREAD_MODES, default=THREAD_MODES[0], required=True, key="thread_mode") == THREAD_MODES[1]:
+        props_studio(version, settings)
+        return
     games = state.cached_explorer_games(version, bool(st.session_state.get("exp_past", False)))
     if games.empty:
         st.info("No simulatable games (need `player_features` rows).")
@@ -731,13 +822,18 @@ def thread_tab(version: str, settings: state.Settings) -> None:
         # same call as the replay tab, so the box score is the one in the exported video
         snap_spec = state.what_if_spec(sim(settings.n_trials, spec).players, spec, out) if out else spec
         snap = state.cached_snap_game(version, gid, "typical", None, settings.n_trials, settings.seed,
-                                      state.depth_json(snap_spec), wjson, json.dumps(sorted(out)))
+                                      state.depth_json(snap_spec), wjson, json.dumps(sorted(out)), state.official_returners(version, gid))
+        lines = state.cached_game_main_lines(version, gid, settings.devig_method, settings.sharp_priority())
         data = social.ThreadData(
             game_id=gid, away=away, home=home, base=base, sim=sim(state.WHATIF_TRIALS, snap_spec) if out else base,
             snap=snap, out=out, rush_def=state.cached_rush_defense(version, gid),
             market=social.game_market(state.cached_latest_odds(version, True), gid, settings.devig_method,
                                       settings.sharp_priority(), game.get("spread_line"), game.get("total_line")),
-            lines=state.cached_game_main_lines(version, gid, settings.devig_method, settings.sharp_priority()))
+            lines=lines, leans={(r.gsis_id, r.stat): state.cached_prop_lean(version, gid, r.gsis_id, r.stat)
+                                for r in lines.itertuples() if r.stat in social.PROP_STATS})
+        data.history = {(pid, stat): state.cached_recent_values(version, gid, pid, stat)
+                        for kind, stat in social.LEADER_STAT.items() for team in (away, home)
+                        if (pid := social._leader(data, team, kind))}
         tweets = social.build_thread(data, lang)
     except ValueError as exc:
         st.warning(str(exc))
@@ -1024,6 +1120,7 @@ def main() -> None:
             whatif_tab(version, settings)
     if t5.open:
         with t5:
+            st.markdown(SNAP_FULL_WIDTH_CSS, unsafe_allow_html=True)
             snap_tab(version, settings)
     if t7.open:
         with t7:

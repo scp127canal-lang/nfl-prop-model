@@ -144,7 +144,9 @@ def evaluate_game(con, g: Mapping[str, Any], model: gs.GameModel, n_trials: int,
         prepared = gs.prepare_game(g["game_id"], con=con, model=model, depth={}, weather=weather,
                                    calibration=calibration, adjustments=adjustments)
         spread = g.get("spread_line")
-        inp = ss.snap_inputs(prepared, away, home, sim, None if spread is None or pd.isna(spread) else float(spread))
+        inp = ss.snap_inputs(prepared, away, home, sim, None if spread is None or pd.isna(spread) else float(spread),
+                              formations=ss.team_formations(con, g["game_id"], [away, home]),
+                              played=ss.season_players(con, g["game_id"], [away, home]))
         ss.calibrate(inp, seed=ss.scenario_seed(g["game_id"], "calibration") % (2**31))
         if snap_games:
             base = seed * 1_000

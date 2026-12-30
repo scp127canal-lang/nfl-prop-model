@@ -69,5 +69,5 @@ def test_field_logos_are_painted_on_the_turf_under_lines_and_players(html):
     assert "const L = art.home; if (!L) return;" in html and "const L = art[side]; if (!L) return false;" in html
     assert field.index("if (endzoneLogo(s, x)) continue;") < field.index("ctx.fillText(t, 0, 3)")
     # live view and 1080p export share the same drawing code: both go through frame() -> drawField()
-    assert "drawField(p);" in html.split("function frame(p, t){", 1)[1][:200]
+    assert "drawField(p);" in html.split("function frame(p, t, ms, set){", 1)[1][:200]
     assert "frame(p, t);" in html.split("function renderFieldTo(", 1)[1].split("function compose(", 1)[0]

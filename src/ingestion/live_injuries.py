@@ -31,6 +31,12 @@ injury designation is out (Out / IR / ...) is ``INA``. :func:`roster_index` turn
 never empties a team. ``player_usage`` overlays this snapshot on nflverse's ``rosters`` for
 upcoming games, and the dashboard re-applies it (30-min cache, :func:`get_live_rosters`).
 
+Returners
+---------
+:func:`fetch_live_returners` reads the depth charts (``.../teams/{team_id}/depthcharts``) of the teams asked for and
+keeps the special teams' ``PR`` and ``KR`` in order, defensive players included, without those ruled out. They only
+name who fields the kicks in the snap-by-snap replay; they never enter the simulated player pool.
+
 Live data is only used for the dashboard's *upcoming* slate; it never enters historical
 feature rows (rule 3). Under pytest a live request is refused unless an ``httpx.Client`` is
 injected, like ``weather_client``. Setting ``NFL_LIVE_INJURIES=0`` disables the feeds.
@@ -61,7 +67,11 @@ AUTO_OUT_STATUSES = ("Out", "IR", "Suspended", "Inactive", "PUP")
 FUZZY_MIN_SCORE = 92.0
 ESPN_TEAMS_URL = "https://site.web.api.espn.com/apis/site/v2/sports/football/nfl/teams"
 ESPN_ROSTER_URL = "https://site.web.api.espn.com/apis/site/v2/sports/football/nfl/teams/{team_id}/roster"
+ESPN_DEPTH_URL = "https://site.web.api.espn.com/apis/site/v2/sports/football/nfl/teams/{team_id}/depthcharts"
 ROSTER_TTL_S = 1800
+RETURNERS_TTL_S = 3600
+RETURNERS_RETRY_S = 300          # an answer with errors is asked again after this long
+RETURNERS_TIMEOUT_S = 6.0        # the replay waits for it
 ESPN_GROUP_STATUS = {"offense": "ACT", "defense": "ACT", "specialteam": "ACT", "specialteams": "ACT",
                      "injuredreserveorout": "RES", "injuredreserve": "RES", "suspended": "SUS",
                      "practicesquad": "DEV"}
@@ -353,6 +363,68 @@ def fetch_live_rosters(client: httpx.Client | None = None, teams: Sequence[str] 
 def get_live_rosters() -> dict[str, Any]:
     """Cached (30 min, shared across sessions) :func:`fetch_live_rosters`."""
     return fetch_live_rosters()
+
+
+# ======================================================================================
+# Punt and kick returners (ESPN depth charts)
+# ======================================================================================
+def parse_espn_returners(payload: dict) -> dict[str, list[dict[str, str]]]:
+    """One team's depth chart JSON -> ``{"PR": [{"name", "espn_id"}, ...], "KR": [...]}``, starter first, without the
+    players ruled out (Out, IR, ...)."""
+    out: dict[str, list[dict[str, str]]] = {"PR": [], "KR": []}
+    for chart in (payload or {}).get("depthchart") or []:
+        for key, slot in (chart.get("positions") or {}).items():
+            role = str(key).upper()
+            if role not in out or out[role]:
+                continue
+            for a in (slot or {}).get("athletes") or []:
+                name = a.get("displayName") or a.get("fullName")
+                hurt = {normalize_status((i or {}).get("status")) for i in a.get("injuries") or []}
+                if name and not hurt & set(AUTO_OUT_STATUSES):
+                    out[role].append({"name": str(name), "espn_id": str(a.get("id") or "")})
+    return out
+
+
+def fetch_live_returners(teams: Sequence[str], client: httpx.Client | None = None) -> dict[str, Any]:
+    """Uncached fetch: ``{"returners": {team: parse_espn_returners(...)}, "fetched_at": iso, "errors": [...]}``. A team
+    that fails or lists nobody is left out: the caller falls back to its own data."""
+    out: dict[str, Any] = {"returners": {}, "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "errors": []}
+    if not live_enabled(client):
+        out["errors"].append("live returners disabled (pytest or NFL_LIVE_INJURIES=0)")
+        return out
+    own = client is None
+    client = client or httpx.Client(timeout=RETURNERS_TIMEOUT_S, follow_redirects=True,
+                                    headers={"User-Agent": "nfl-prop-model/1.0"})
+    try:
+        try:
+            r = client.get(ESPN_TEAMS_URL)
+            r.raise_for_status()
+            ids = parse_espn_teams(r.json())
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            logger.warning("live returners: team list failed: %s", exc)
+            out["errors"].append(f"teams: {type(exc).__name__}")
+            return out
+        for team in teams:
+            try:
+                r = client.get(ESPN_DEPTH_URL.format(team_id=ids[team]))
+                r.raise_for_status()
+                found = parse_espn_returners(r.json())
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                logger.warning("live returners: %s failed: %s", team, exc)
+                out["errors"].append(f"{team}: {type(exc).__name__}")
+                continue
+            if found["PR"] or found["KR"]:
+                out["returners"][team] = found
+    finally:
+        if own:
+            client.close()
+    return out
+
+
+@st.cache_data(ttl=RETURNERS_TTL_S, show_spinner="Consultando regresadores (ESPN)…")
+def get_live_returners(teams: tuple[str, ...]) -> dict[str, Any]:
+    """Cached (1 h, shared across sessions) :func:`fetch_live_returners`."""
+    return fetch_live_returners(teams)
 
 
 def roster_index(rosters: pd.DataFrame | None) -> dict[str, Any]:

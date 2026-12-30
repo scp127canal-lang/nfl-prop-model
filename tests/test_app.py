@@ -301,6 +301,8 @@ def test_scanner_shopper_explorer_and_backtest_content(env, no_network):
     assert {"+EV bets", "Off-market quotes", "Stale quotes", "Bets", "ROI", "Avg CLV"} <= set(labels)
     # explorer: choose the WR with book lines -> histogram + book line table
     at.selectbox(key="exp_game").set_value(env["game_id"]).run()
+    options = at.selectbox(key="exp_player").options
+    assert len(options) > 10 and not [o for o in options if "inactive" in o]
     at.selectbox(key="exp_player").set_value(env["wr"]).run()
     at.button_group(key=f"exp_stat_{env['wr']}").set_value("receptions").run()
     assert not at.exception, [e.value for e in at.exception]
@@ -462,12 +464,22 @@ def test_depth_panel_stages_and_rerun_applies(slate, no_network):
     assert at.session_state["depth_applied"]["inactive"] == [slate["wr"]]
     assert at.session_state["sim_runs"] == runs + 1
     assert not any("re-run the simulations" in w.value for w in at.sidebar.warning)
-    # player sim: the ruled-out WR stays selectable but explains how to bring him back
+    # player sim: the ruled-out WR is not offered, and a note says how to bring him back
     at.toggle(key="exp_past").set_value(True).run()
     at.selectbox(key="exp_game").set_value(slate["game_id"]).run()
-    at.selectbox(key="exp_player").set_value(slate["wr"]).run()
     assert not at.exception, [e.value for e in at.exception]
-    assert any("Inactive / Out" in i.value for i in at.info)
+    name = f"{slate['home']} WR1 (WR, {slate['home']})"
+    assert name not in at.selectbox(key="exp_player").options
+    assert any("Inactive / Out" in c.value and name in c.value for c in at.caption)
+    # brought back, chosen, and ruled out again: the selector moves on to another player
+    rerun = lambda: next(b for b in at.sidebar.button if b.label == "🔄 Re-run Match Simulations").click().run()  # noqa: E731
+    at.sidebar.multiselect(key="depth_inactive").set_value([]).run()
+    rerun()
+    at.selectbox(key="exp_player").set_value(slate["wr"]).run()
+    at.sidebar.multiselect(key="depth_inactive").set_value([slate["wr"]]).run()
+    rerun()
+    assert not at.exception, [e.value for e in at.exception]
+    assert at.session_state["exp_player"] != slate["wr"] and name not in at.selectbox(key="exp_player").options
     assert no_network == []
 
 
@@ -604,7 +616,7 @@ def test_player_sim_button_opens_the_same_game_in_snap_tab(env, no_network):
     data = _json.loads(html.split("const D = ", 1)[1].split(";\nconst P", 1)[0])
     pbp = next(d.value for d in at.dataframe if "description" in d.value.columns)
     assert [p["description"] for p in data["plays"]] == pbp["description"].tolist()
-    assert '$("desc").textContent = p.description;' in html
+    assert "text: P[i].description" in html and "d.textContent = say.text;" in html
     assert no_network == []
 
 
@@ -637,12 +649,12 @@ def test_what_if_tab_runs_without_a_player_and_opens_the_replay(env, no_network)
     assert at.session_state["main_tabs"] == "🏈 Snap-by-Snap Sim"
     assert at.session_state["what_if_out_players"] == res["out"]
     assert at.session_state["selected_game_id"] == env["game_id"]
-    assert any("Simulación What-If · Sin:" in w.value for w in at.warning)
+    assert any("Simulación What-If · Sin:" in w.value for w in at.caption)
     picked = at.multiselect(key=f"snap_out_home_{env['game_id']}").value + at.multiselect(key=f"snap_out_away_{env['game_id']}").value
     assert len(picked) == 1                                                # the replay's multiselects start from them
     assert len(at.get("iframe")) == 1
     at.button(key="snap_restore").click().run()
-    assert "what_if_out_players" not in at.session_state and not any("What-If · Sin" in w.value for w in at.warning)
+    assert "what_if_out_players" not in at.session_state and not any("What-If · Sin" in w.value for w in at.caption)
     assert no_network == []
 
 
@@ -664,11 +676,11 @@ def test_snap_tab_picks_any_game_and_resimulates_without_players(env, no_network
     base = data()
     wr = next(o for o in home.options if "(WR)" in o)
     home.select(wr).run()
-    assert not at.get("warning") or not any("What-If · Sin" in w.value for w in at.warning)   # not applied yet
+    assert not any("What-If · Sin" in w.value for w in at.caption)   # not applied yet
     at.button(key="snap_apply_out").click().run()
     assert not at.exception, [e.value for e in at.exception]
     out = at.session_state["what_if_out_players"]
-    assert len(out) == 1 and any("Simulación What-If · Sin:" in w.value for w in at.warning)
+    assert len(out) == 1 and any("Simulación What-If · Sin:" in w.value for w in at.caption)
     d = data()
     assert len(d["excluded"]) == 1 and d["excluded"][0] in wr
     assert all(out[0] not in side for side in (d["plays"][-1]["box"]["home"], d["plays"][-1]["box"]["away"]))
@@ -681,7 +693,7 @@ def test_snap_tab_picks_any_game_and_resimulates_without_players(env, no_network
     assert other != gid
     assert not at.exception, [e.value for e in at.exception]
     assert at.session_state["selected_game_id"] == other and "what_if_out_players" not in at.session_state
-    assert not any("What-If · Sin" in w.value for w in at.warning) and data()["excluded"] == []
+    assert not any("What-If · Sin" in w.value for w in at.caption) and data()["excluded"] == []
     assert no_network == []
 
 
@@ -695,10 +707,10 @@ def test_thread_studio_tab_builds_six_posts_and_the_package(env, no_network, mon
     at.run()
     assert not at.exception, [e.value for e in at.exception]
     posts = lambda: [t.value for t in at.text_area if str(t.key).startswith("thread_")]  # noqa: E731
-    assert len(posts()) == 6 and "simulaciones" in posts()[0]
+    assert len(posts()) == 6 and "Nuestras" in posts()[0]
     assert at.selectbox(key="thread_game").value == env["game_id"]
     at.segmented_control(key="thread_lang").set_value("English").run()
-    assert not at.exception and len(posts()) == 6 and "simulations" in posts()[0]
+    assert not at.exception and len(posts()) == 6 and "Our " in posts()[0]
     at.text_area[0].set_value("x" * 281).run()                    # too long: flagged, package blocked
     assert any("281/280" in e.value for e in at.error)
     at.button(key="thread_open_snap").click().run()
@@ -706,3 +718,47 @@ def test_thread_studio_tab_builds_six_posts_and_the_package(env, no_network, mon
     assert at.session_state["main_tabs"] == "🏈 Snap-by-Snap Sim" and at.get("iframe")
     assert at.segmented_control(key="snap_scenario").value == "🎯 Simulación Típica"
     assert no_network == []
+
+
+def test_sidebar_is_hidden_only_in_the_snap_tab(env, no_network):
+    at = _run_app()
+    hidden = lambda: any('section[data-testid="stSidebar"] { display: none !important; }' in m.value for m in at.markdown)  # noqa: E731
+    at.toggle(key="exp_past").set_value(True).run()
+    at.selectbox(key="exp_game").set_value(env["game_id"]).run()
+    assert not hidden()
+    kelly = at.sidebar.slider(key="kelly").value
+    at.session_state["main_tabs"] = "🏈 Snap-by-Snap Sim"
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert hidden() and at.sidebar.slider(key="kelly").value == kelly      # hidden, not removed: settings survive
+    at.session_state["main_tabs"] = "🛒 Line Shopper"
+    at.run()
+    assert not hidden() and no_network == []
+
+
+def test_prop_infographics_are_generated_from_the_button_only(env, no_network, monkeypatch):
+    from src.app import social_studio as so
+    monkeypatch.setattr(state, "logo_bytes", lambda url: None)
+    priced = state.cached_price_markets
+    monkeypatch.setattr(state, "cached_price_markets", lambda *a, **k: priced(*a[:5], True, *a[6:], **k))   # the fixture's games have started
+    pools, pool = [], state.prop_pool
+    monkeypatch.setattr(state, "prop_pool", lambda *a: pools.append(pool(*a)) or pools[-1])
+    drawn, draw = [], so.render_prop_infographic_png
+    monkeypatch.setattr(so, "render_prop_infographic_png", lambda *a: drawn.append(1) or draw(*a))
+    at = _run_app(min_edge_pct=0.0)
+    at.session_state["main_tabs"] = state.THREAD_TAB
+    at.run()
+    at.segmented_control(key="thread_mode").set_value("🖼️ Infografías de props").run()
+    assert not at.exception, [e.value for e in at.exception]
+    box = at.multiselect(key="prop_picks")
+    assert box.options and not drawn and not at.text_area
+    box.set_value(pools[-1][0]["selection_key"].tolist()[:2]).run()
+    at.button(key="props_make").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert len(drawn) == 2 and any("Pack de 2 Infografías" in b.label for b in at.get("download_button"))
+    hook = [t for t in at.text_area if str(t.key).startswith("props_hook_")]
+    assert len(hook) == 1 and "2 jugadas" in hook[0].value
+    at.segmented_control(key="props_lang").set_value("English").run()
+    assert len(drawn) == 2 and "2 spots" in at.text_area[0].value            # a rerun does not draw again
+    at.multiselect(key="prop_picks").set_value([]).run()
+    assert at.button(key="props_make").disabled and any("cambiaron" in w.value for w in at.warning) and no_network == []

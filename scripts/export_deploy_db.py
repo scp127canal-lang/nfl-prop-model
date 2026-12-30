@@ -11,7 +11,8 @@ What is copied
   ``player_id_map``, ``schedules``, ``backtest_results``, ``backtest_bets``, ``raw_odds``,
   ``td_predictions``, ``rosters`` and ``players`` (the last two feed the entity resolver, rule 4), and
   ``defense_vs_position`` (DvP factors; the slim ``player_weekly`` can't rebuild it),
-  ``defense_scheme`` / ``player_scheme`` (pressure and pass-depth profiles, built from ``pbp``), plus
+  ``defense_scheme`` / ``player_scheme`` (pressure and pass-depth profiles, built from ``pbp``),
+  ``team_formations`` (shotgun and personnel rates behind the snap-by-snap formations), plus
   ``odds_snapshots`` (one row per selection per Pull Live Odds, for historical CLV; skipped if absent)
   and ``injuries`` (official weekly reports).
   ``player_features`` already carries the roster-only rows (backups / depth players with no recent
@@ -20,6 +21,7 @@ What is copied
   ``player_usage`` read — instead of every daily snapshot.
 * ``player_weekly`` slimmed to the id/date/stat columns used by the simulator's efficiency priors
   and prop settlement.
+* ``skill_games``: ``snap_counts`` reduced to (player, game, team) of the last two seasons.
 * ``team_game_actuals``: the per-(game, offense) aggregate the game model trains on, computed
   from ``pbp`` with the exact same SQL as ``game_sim.build_game_dataset``.
 * ``pbp`` itself (and the other raw nflverse tables) is excluded.
@@ -61,12 +63,14 @@ DEFAULT_MAX_MB = 65.0
 
 FULL_TABLES = ["team_features", "player_features", "player_id_map", "schedules", "backtest_results",
                "backtest_bets", "raw_odds", "td_predictions", "rosters", "players", "defense_vs_position",
-               "odds_snapshots", "injuries", "defense_scheme", "player_scheme"]
+               "odds_snapshots", "injuries", "defense_scheme", "player_scheme",
+               "team_formations"]
 REQUIRED_TABLES = {"team_features", "player_features", "schedules"}
 PLAYER_WEEKLY_COLUMNS = ["gsis_id", "player_name", "player_display_name", "position", "team", "game_id",
                          "season", "week", "season_type", "game_date", "targets", "receptions",
                          "receiving_yards", "receiving_tds", "carries", "rushing_yards", "rushing_tds",
                          "attempts", "completions", "passing_yards", "passing_tds", "passing_interceptions",
+                         "punt_returns", "kickoff_returns", "pat_att",
                          *SETTLE_COLUMNS.values()]
 
 
@@ -160,6 +164,14 @@ def export(src: Path = DEFAULT_SRC, dst: Path = DEFAULT_DST, max_mb: float = DEF
             con.execute(f'CREATE TABLE main.player_weekly AS SELECT {", ".join(keep)} FROM src.player_weekly')
         else:
             logger.warning("skipping player_weekly (not in source DB)")
+
+        if "snap_counts" in have and "position" in _columns(con, "snap_counts"):              # who played, for games without a stat row (prop infographics)
+            con.execute("""CREATE TABLE main.skill_games AS
+                SELECT DISTINCT gsis_id, game_id, team FROM src.snap_counts
+                WHERE gsis_id IS NOT NULL AND offense_snaps > 0 AND position IN ('QB', 'RB', 'FB', 'HB', 'WR', 'TE')
+                  AND season >= (SELECT MAX(season) - 1 FROM src.snap_counts)""")
+        elif "skill_games" in have:
+            con.execute("CREATE TABLE main.skill_games AS SELECT * FROM src.skill_games")
 
         if "pbp" in have:
             con.execute(f"CREATE TABLE main.{TEAM_GAME_ACTUALS_TABLE} AS "

@@ -810,6 +810,76 @@ def _redistribute(df: pd.DataFrame, team: str, vacated: Mapping[str, float], gro
         df.loc[rec, col] += amount * w / w.sum()
 
 
+FILLER_MIN_GAMES = 3             # games the team must have played this season before a player without snaps is filler
+FILLER_MAX_SHARE = 0.10          # targets + carries: above it he is a player who is expected to matter (back from injury)
+
+
+def season_players(con: duckdb.DuckDBPyConnection, game_id: str, teams: Sequence[str]) -> dict[str, frozenset[str]]:
+    """team -> ids of everybody with an offensive snap this season before the game, on any team, for the teams with
+    :data:`FILLER_MIN_GAMES` recorded games. From ``snap_counts``, the deploy database's ``skill_games`` or the audit
+    snapshot's ``snaps``; ``{}`` without any of them."""
+    have = {r[0] for r in con.execute("SELECT table_name FROM information_schema.tables").fetchall()}
+    source = "snap_counts WHERE offense_snaps > 0" if "snap_counts" in have else next((t for t in ("skill_games", "snaps") if t in have), None)
+    if source is None:
+        return {}
+    rows = con.execute(f"""
+        WITH g AS (SELECT season, CAST(game_date AS DATE) AS d FROM schedules WHERE game_id = ?)
+        SELECT DISTINCT x.game_id, x.gsis_id, s.home_team, s.away_team
+        FROM (SELECT game_id, gsis_id FROM {source}) x JOIN schedules s ON s.game_id = x.game_id, g
+        WHERE s.season = g.season AND CAST(s.game_date AS DATE) < g.d AND x.gsis_id IS NOT NULL""", [game_id]).fetchall()
+    ids = frozenset(str(r[1]) for r in rows)
+    return {t: ids for t in teams if len({r[0] for r in rows if t in r[2:]}) >= FILLER_MIN_GAMES}
+
+
+def drop_fillers(players: pd.DataFrame, played: Mapping[str, frozenset[str]]) -> pd.DataFrame:
+    """``players`` with the active backs, receivers and tight ends who have not played an offensive snap all season
+    (``played``: :func:`season_players`) made inactive: they only have a rookie prior. Their share goes to the
+    teammates as when a player is out. Kept: quarterbacks, whoever has more than :data:`FILLER_MAX_SHARE`, and a
+    position group that would be left empty."""
+    df = players.copy()
+    df["filler"] = False                 # inactive only for this reason: he may still return kicks
+    group = df["position"].replace({"FB": "RB", "HB": "RB"})
+    for team, ids in played.items():
+        mine = (df["team"] == team) & df["active"].astype(bool)
+        gone = mine & (group != "QB") & ~df["gsis_id"].astype(str).isin(ids) & (df["target_share"] + df["carry_share"] <= FILLER_MAX_SHARE)
+        for g in group[gone].unique():
+            if gone[mine & (group == g)].all():
+                gone &= group != g
+        df.loc[gone, "active"], df.loc[gone, "filler"] = False, True
+        for i in df.index[gone]:
+            share = {c: float(df.at[i, c]) for c in ("target_share", "carry_share")}
+            df.loc[i, ["target_share", "carry_share"]] = 0.0
+            _redistribute(df, team, share, group[i])
+    return df
+
+
+SKILL_POSITIONS = ("QB", "RB", "FB", "HB", "WR", "TE")
+OUT_NOTE_SHARE = 0.05            # usage from which an absence is named under the selector
+
+
+def selectable_players(players: pd.DataFrame, out: Sequence[str] = ()) -> pd.DataFrame:
+    """The rows of ``SimResult.players`` that Player Sim offers: everybody simulated, which are the offensive players of
+    the snap-by-snap replay, plus the healthy backup quarterbacks (picked as starters in the sidebar). Neither the
+    injured nor the roster filler (:func:`drop_fillers`). ``out``: ids ruled out by hand."""
+    pos, on = players["position"], players["active"].astype(bool)
+    hurt = players["is_out"].fillna(False).astype(bool) if "is_out" in players else False
+    backup = (pos == "QB") & ~on & ~hurt & ~players["gsis_id"].astype(str).isin([str(x) for x in out])
+    return players[pos.isin(SKILL_POSITIONS) & (on | backup)].copy()
+
+
+def unavailable_players(players: pd.DataFrame, offered: set[str]) -> pd.DataFrame:
+    """Who is missing from ``offered`` (:func:`selectable_players`) for being out and matters: backs, receivers and tight
+    ends, not roster filler, with more than :data:`OUT_NOTE_SHARE` of the targets + carries when they play, the most used first."""
+    use = sum(players[c].fillna(0.0) for c in ("target_share_if_active", "carry_share_if_active") if c in players)
+    m = (players["position"].isin(SKILL_POSITIONS) & (players["position"] != "QB") & ~players["active"].astype(bool)
+         & ~players["gsis_id"].isin(offered) & (use > OUT_NOTE_SHARE))
+    if "filler" in players:
+        m &= ~players["filler"].fillna(False).astype(bool)
+    if "qual_games" in players:
+        m &= players["qual_games"].fillna(0) > 0             # never played: nobody misses him
+    return players[m].assign(_u=use).sort_values(["team", "_u"], ascending=[True, False]).drop(columns="_u")
+
+
 def _pass_efficiency(df: pd.DataFrame, team: str, factor: float, skip: set[str]) -> None:
     """Scale the team's receiving efficiency so yards per attempt moves by ``factor`` (in place)."""
     if abs(factor - 1.0) < 1e-9:
@@ -1921,6 +1991,8 @@ def prepare_game(game_id: str, usage_overrides: Mapping[str, Mapping[str, Any]] 
         params, _ = game_inputs(con, game_id, model=model, kind=kind, spread=spread, total=total)
         cal = STAT_CALIBRATION_FACTORS if calibration is None else calibration
         players = load_players(con, game_id, cal)
+        if adj["drop_fillers"]:
+            players = drop_fillers(players, season_players(con, game_id, list(params)))
         dvp = defense_factors(con, game_id) if adj["defense_vs_position"] else {}
         scheme_ctx = scheme_context(con, game_id, players["gsis_id"].tolist(), players["game_date"].iloc[0])
     finally:
