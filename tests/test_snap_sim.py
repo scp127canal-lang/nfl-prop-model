@@ -358,7 +358,7 @@ def test_replay_html_embeds_data_safely(games):
     for label in ("LAST PLAY", "Prev", "Play", "Next", "1x", "2x", "4x", 'type="range"', "<canvas", "Win Prob",
                   "rgba(10,14,22,0.78)", "blur(12px)", "rgba(255,255,255,0.12)", "#0B0E14", "rgba(255,255,255,0.07)",
                   "goalpost(", "family=Inter:wght@400;600;700;800&family=Teko:wght@600;700", "WIN PROBABILITY", "#0F1815",
-                  "🎬 Exportar Video", "captureStream(EXPORT_FPS)", "MediaRecorder", "Grabando 1080p (1x)... ", "`Jugada ${i + 1} / ${N}`", "Detener / Guardar",
+                  "🎬 Exportar Video", "captureStream(EXPORT_FPS)", "MediaRecorder", "Grabando 1080p (${speed}x)... ", "`Jugada ${i + 1} / ${N}`", "Detener / Guardar",
                   "_at_${D.home}_sim.${ext}", 'id="bug"', 'id="clock"',
                   "INCOMPLETE", "setLineDash", "receiver_name", "rusher_name"):
         assert label in html
@@ -372,7 +372,7 @@ def test_export_button_lives_in_the_controls_and_names_the_file(games):
     assert data["away_name"] == sr.team_name(g.away) and data["home_name"] == sr.team_name(g.home)
     ctrl = html.split('<div id="ctrl">', 1)[1].split('</div>\n      </div></div>', 1)[0]
     assert 'id="exp"' in ctrl and 'id="slider"' in ctrl
-    assert "EXPORT_SPEED = 1," in html and "EXPORT_FPS = 60" in html and "EXPORT_BPS = 12000000" in html
+    assert "EXPORT_SPEED" not in html and "EXPORT_FPS = 60" in html and "EXPORT_BPS = 12000000" in html
     assert "EW = 1920, EH = 1080" in html
     mimes = html.split("function pickMime", 1)[1].split("]", 1)[0]
     assert mimes.index("video/mp4;codecs=avc1") < mimes.index("video/webm;codecs=vp9") < mimes.index("video/webm;codecs=vp8")
@@ -1277,6 +1277,8 @@ def test_special_scenes_always_play_at_1x(games):
     assert re.findall(r'data-s="([\d.]+)">([\d.]+)x<', html) == [(s, s) for s in ("1", "1.5", "2", "4")]
     loop = html.split("function loop(ts){", 1)[1].split("\nfunction ", 1)[0]
     assert "playMs += dt * effectiveSpeed(cur, ph)" in loop and "* speed" not in loop
+    export = html.split("async function exportVideo(){", 1)[1].split("\n}", 1)[0]          # the video keeps the player's speed and rule
+    assert "ms += dt * effectiveSpeed(i, ph)" in export and "* speed" not in export and "(1x)" not in export
 
 
 def test_replay_celebrates_touchdowns_and_glows(games):

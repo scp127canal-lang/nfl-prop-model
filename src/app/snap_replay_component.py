@@ -21,14 +21,14 @@ Layout (modern sports-broadcast look, Teko for numbers / clock / down & distance
   attempts prop), receiving the top ``REC_TOP`` with at least one catch;
 * a compact translucent HUD over the bottom of the field with only the controls (prev, play / pause,
   next, 1x / 1.5x / 2x / 4x, scrubber, ``1 / 137`` counter; space and arrow keys too) and ``🎬 Exportar
-  Video``: it replays the whole game at 1x (each play's natural length, both pass / run phases) on a
+  Video``: it replays the whole game at the speed selected in the player (special scenes at 1x, as live) on a
   fixed 1920x1080 compositor canvas that redraws every element above each frame (the layout is designed
   in 1600x900 units and drawn at a 1.2 scale, the field rendered natively at 1080p, so the size of the
   browser window never matters), records ``captureStream(60)`` with ``MediaRecorder`` at 12 Mbps (MP4
-  / H.264 first, else WebM VP9 / VP8), shows ``⏺ Grabando 1080p (1x)... Jugada n / N`` and a
+  / H.264 first, else WebM VP9 / VP8), shows ``⏺ Grabando 1080p (1.5x)... Jugada n / N`` and a
   ``⏹ Detener / Guardar`` button that stops early and downloads what was recorded; at the end it
   downloads ``{away}_at_{home}_sim.mp4`` (or ``.webm``). Recording runs in real time (about 4.5 s per
-  play, ~12-13 min for a full game), keeps the video in memory until it is saved, and needs the tab to
+  play at 1x, ~12-13 min for a full game; less at 1.5x / 2x / 4x), keeps the video in memory until it is saved, and needs the tab to
   stay visible.
 
 A touchdown holds a giant slanted ``TOUCHDOWN`` in the colour of the team that scored, then its extra point is kicked
@@ -312,7 +312,7 @@ html,body { margin:0; height:__HEIGHT__px; color:var(--text); overflow:hidden; f
           <input type="range" id="slider" min="0" value="0" aria-label="Saltar a jugada">
           <span id="pos"></span>
           <button class="btn" id="summary" title="Salta a la secuencia de cierre: Final con la curva de Win Probability, Box score completo y el resumen de todas las simulaciones.">🎬 Ver Resumen Final</button>
-          <button class="btn" id="exp" title="Graba el partido completo (jugada 1 a la última) en video 1080p a velocidad 1x (~4.5 s por jugada) y lo descarga. Puedes detenerlo antes y guardar lo grabado. Mantén esta pestaña visible mientras graba.">🎬 Exportar Video</button>
+          <button class="btn" id="exp" title="Graba el partido completo (jugada 1 a la última) en video 1080p a la velocidad seleccionada (1x: ~4.5 s por jugada; las escenas especiales van siempre a 1x) y lo descarga. Puedes detenerlo antes y guardar lo grabado. Mantén esta pestaña visible mientras graba.">🎬 Exportar Video</button>
         </div>
       </div></div>
   <div class="box" id="boxH"><div class="bh"><span class="blg" id="hBoxLogo"></span><div class="bhc"><span class="bn" id="hBoxNick"></span><span class="bt" id="hBoxTot"></span></div></div><div id="hBoxRows"></div></div>
@@ -1151,7 +1151,7 @@ document.addEventListener("keydown", e => { if (e.target === slider || rec) retu
 // records captureStream(60) of it at 12 Mbps; nothing leaves the browser. The layout is written in
 // 1600x900 design units (LW x LH) and drawn with a uniform ES = 1.2 transform: text and shapes stay
 // vector-sharp, and the field is rendered offscreen at native 1080p pixels (no upscaling).
-const EXPORT_SPEED = 1, EXPORT_FPS = 60, EXPORT_BPS = 12000000;
+const EXPORT_FPS = 60, EXPORT_BPS = 12000000;
 const EXPORT_OUTRO_FADE = 600, EXPORT_OUTRO_TAIL = 2500;  // ms: crossfade into the closing sequence; last frame held (stopping drops the frames still being encoded)
 const EW = 1920, EH = 1080, LW = 1600, LH = 900, ES = EW / LW;
 let rec = null, preparing = false;
@@ -1382,29 +1382,30 @@ async function exportVideo(){
     flash(`✅ Video ${r && r.stopping ? "guardado (detenido)" : "listo"}: ${a.download} (${(blob.size / 1048576).toFixed(1)} MB)`); show(cur);
   };
   mr.start(500);
-  const t0rec = performance.now(), last = {kind: "card", card: "Final", ms: FINAL_MS, k: 1}; let i = 0, start = null, sec = -1;
+  const t0rec = performance.now(), last = {kind: "card", card: "Final", ms: FINAL_MS, k: 1}; let i = 0, prev = null, ms = 0, sec = -1;
   let outroAt = null;                                     // timestamp the closing sequence started
   const mmss = ms => { const x = Math.floor(ms / 1000); return `${Math.floor(x / 60)}:${String(x % 60).padStart(2, "0")}`; };
   settled = -1; show(0, 0);
   const step = ts => {
     if (!rec || rec.stopping) return;
-    if (start === null) start = ts;
+    const dt = prev === null ? 0 : Math.min(ts - prev, 250); prev = ts;
     const now = Math.floor((performance.now() - t0rec) / 1000);
     if (outroAt !== null) {                               // closing sequence: 3 screens, then save
       const oe = ts - outroAt;
-      if (sec !== now) { sec = now; recUI(true, `⏺ Grabando 1080p (1x)... Resumen final · ${mmss(performance.now() - t0rec)}`); }
+      if (sec !== now) { sec = now; recUI(true, `⏺ Grabando 1080p (${speed}x)... Resumen final · ${mmss(performance.now() - t0rec)}`); }
       if (oe < EXPORT_OUTRO_FADE) composeAt(c, N - 1, last);
       c.setTransform(ES, 0, 0, ES, 0, 0); c.globalAlpha = Math.min(1, oe / EXPORT_OUTRO_FADE);
       drawOutro(c, Math.min(oe / 1000, OUTRO_DUR)); c.globalAlpha = 1; c.setTransform(1, 0, 0, 1, 0, 0);
       if (oe >= OUTRO_DUR * 1000 + EXPORT_OUTRO_TAIL) { mr.stop(); return; }
       requestAnimationFrame(step); return;
     }
-    let ph = phaseAt(i, (ts - start) * EXPORT_SPEED, true);
+    let ph = phaseAt(i, ms, true);                         // same clock as loop(); the speed buttons are locked while recording
+    if (ph) { ms += dt * effectiveSpeed(i, ph); ph = phaseAt(i, ms, true); }
     if (!ph) {
       if (i === N - 1) { outroAt = ts; requestAnimationFrame(step); return; }
-      i += 1; start = ts; settled = -1; sec = -1; show(i, 0); ph = phaseAt(i, 0, true);
+      i += 1; ms = 0; settled = -1; sec = -1; show(i, 0); ph = phaseAt(i, 0, true);
     }
-    if (sec !== now) { sec = now; recUI(true, `⏺ Grabando 1080p (1x)... ${ph.kind === "open" ? "Kickoff" : `Jugada ${i + 1} / ${N}`} · ${mmss(performance.now() - t0rec)}`); }
+    if (sec !== now) { sec = now; recUI(true, `⏺ Grabando 1080p (${speed}x)... ${ph.kind === "open" ? "Kickoff" : `Jugada ${i + 1} / ${N}`} · ${mmss(performance.now() - t0rec)}`); }
     stage(i, ph); composeAt(c, i, ph);
     requestAnimationFrame(step);
   };
