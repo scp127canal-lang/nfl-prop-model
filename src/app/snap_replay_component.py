@@ -29,7 +29,8 @@ Layout (modern sports-broadcast look, Teko for numbers / clock / down & distance
   ``⏹ Detener / Guardar`` button that stops early and downloads what was recorded; at the end it
   downloads ``{away}_at_{home}_sim.mp4`` (or ``.webm``). Recording runs in real time (about 4.5 s per
   play at 1x, ~12-13 min for a full game; less at 1.5x / 2x / 4x), keeps the video in memory until it is saved, and needs the tab to
-  stay visible.
+  stay visible. ``🔊 Música ON / 🔇 OFF`` (remembered by the browser) puts :data:`MUSIC_FILE` under the video, looped at
+  :data:`MUSIC_GAIN`; it only goes into the recording, the page itself is silent.
 
 A touchdown holds a giant slanted ``TOUCHDOWN`` in the colour of the team that scored, then its extra point is kicked
 (``PAT_MS``); meanwhile that side of the scorebug and its box-score card pulse in the team colour. Sacks, interceptions
@@ -59,15 +60,23 @@ sandbox allows downloads.
 
 from __future__ import annotations
 
+import base64
 import json
+import logging
+from pathlib import Path
 from typing import Any
 
 import streamlit as st
+from streamlit import runtime
 
 from src.app.team_logos import team_logo_url
 from src.models import snap_sim as ss
 
+logger = logging.getLogger(__name__)
+
 HEIGHT = 780
+MUSIC_FILE = Path(__file__).resolve().parents[2] / "assets" / "audio" / "nfl_bg_music.wav"   # scripts/generate_broadcast_music.py
+MUSIC_GAIN = 0.22                # background level in the exported video
 # Primary / secondary colours (hex) by nflverse abbreviation
 TEAM_COLORS: dict[str, tuple[str, str]] = {
     "ARI": ("#97233F", "#FFB612"), "ATL": ("#A71930", "#A5ACAF"), "BAL": ("#241773", "#9E7C0C"),
@@ -124,12 +133,28 @@ def _json_for_script(data: Any) -> str:
             .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
 
 
-def replay_html(game: ss.SnapGame, height: int = HEIGHT) -> str:
-    return _TEMPLATE.replace("__HEIGHT__", str(int(height))).replace("__DATA__", _json_for_script(replay_payload(game)))
+def music_url(path: Path = MUSIC_FILE) -> str:
+    """Address of the background music for the replay's iframe, "" without the file. Streamlit serves it (as it does
+    for ``st.audio``), so its 5.6 MB are not sent again inside the HTML of every replay; if that fails it is embedded."""
+    if not path.is_file():
+        return ""
+    try:
+        if runtime.exists():
+            # relative to the page, so it also works when the app is served under a sub-path
+            return runtime.get_instance().media_file_mgr.add(str(path), "audio/wav", "snap_replay_music").lstrip("/")
+    except Exception:  # noqa: BLE001 - internal API: never lose the replay over its music
+        logger.exception("could not serve the replay music; embedding it")
+    return "data:audio/wav;base64," + base64.b64encode(path.read_bytes()).decode()
+
+
+def replay_html(game: ss.SnapGame, height: int = HEIGHT, music: str = "") -> str:
+    """The whole player. ``music``: :func:`music_url`; without it the video has no sound and the switch is off."""
+    return (_TEMPLATE.replace("__HEIGHT__", str(int(height))).replace("__MUSIC_GAIN__", str(MUSIC_GAIN))
+            .replace("__MUSIC__", _json_for_script(music)).replace("__DATA__", _json_for_script(replay_payload(game))))
 
 
 def render_snap_replay(game: ss.SnapGame, height: int = HEIGHT) -> None:
-    st.iframe(replay_html(game, height), height=height,
+    st.iframe(replay_html(game, height, music_url()), height=height,
               alt=f"Repetición jugada por jugada simulada de {game.away} en {game.home}")
 
 
@@ -260,7 +285,8 @@ html,body { margin:0; height:__HEIGHT__px; color:var(--text); overflow:hidden; f
 #speeds .btn.on { background:rgba(242,193,78,0.22); color:var(--gold); font-weight:700; }
 #slider { flex:1; accent-color:var(--gold); min-width:60px; }
 #pos { font-size:12px; color:var(--muted); min-width:58px; text-align:right; font-variant-numeric:tabular-nums; }
-#exp { font-weight:700; white-space:nowrap; }
+#exp, #music { font-weight:700; white-space:nowrap; }
+#music[aria-pressed="false"] { color:var(--muted); font-weight:400; }
 #exp.rec { background:rgba(255,77,77,0.18); border-color:rgba(255,77,77,0.6); }
 /* closing broadcast sequence (full-frame overlay over the whole player) */
 #outrowrap { position:fixed; inset:0; z-index:40; background:#000; opacity:0; pointer-events:none; transition:opacity .6s ease; }
@@ -312,6 +338,7 @@ html,body { margin:0; height:__HEIGHT__px; color:var(--text); overflow:hidden; f
           <input type="range" id="slider" min="0" value="0" aria-label="Saltar a jugada">
           <span id="pos"></span>
           <button class="btn" id="summary" title="Salta a la secuencia de cierre: Final con la curva de Win Probability, Box score completo y el resumen de todas las simulaciones.">🎬 Ver Resumen Final</button>
+          <button class="btn" id="music" aria-pressed="true" title="Música de fondo del video exportado (suave, en bucle). Aquí no suena: solo va en la grabación.">🔊 Música ON</button>
           <button class="btn" id="exp" title="Graba el partido completo (jugada 1 a la última) en video 1080p a la velocidad seleccionada (1x: ~4.5 s por jugada; las escenas especiales van siempre a 1x) y lo descarga. Puedes detenerlo antes y guardar lo grabado. Mantén esta pestaña visible mientras graba.">🎬 Exportar Video</button>
         </div>
       </div></div>
@@ -1151,10 +1178,31 @@ document.addEventListener("keydown", e => { if (e.target === slider || rec) retu
 // records captureStream(60) of it at 12 Mbps; nothing leaves the browser. The layout is written in
 // 1600x900 design units (LW x LH) and drawn with a uniform ES = 1.2 transform: text and shapes stay
 // vector-sharp, and the field is rendered offscreen at native 1080p pixels (no upscaling).
-const EXPORT_FPS = 60, EXPORT_BPS = 12000000;
+const EXPORT_FPS = 60, EXPORT_BPS = 12000000, EXPORT_AUDIO_BPS = 192000;
 const EXPORT_OUTRO_FADE = 600, EXPORT_OUTRO_TAIL = 2500;  // ms: crossfade into the closing sequence; last frame held (stopping drops the frames still being encoded)
 const EW = 1920, EH = 1080, LW = 1600, LH = 900, ES = EW / LW;
 let rec = null, preparing = false;
+// Background music: decoded once, looped sample by sample and mixed only into the recorded stream (never the speakers).
+const MUSIC_URL = __MUSIC__, MUSIC_GAIN = __MUSIC_GAIN__, MUSIC_KEY = "snap_replay_music";
+let musicOn = !!MUSIC_URL, musicData = null;
+try { if (localStorage.getItem(MUSIC_KEY) === "off") musicOn = false; } catch (e) {}      // storage can be blocked
+function musicUI(){ const b = $("music"); b.textContent = musicOn ? "🔊 Música ON" : "🔇 Música OFF"; b.setAttribute("aria-pressed", musicOn);
+  b.disabled = !MUSIC_URL || !!rec || preparing; }
+$("music").onclick = () => { musicOn = !musicOn; try { localStorage.setItem(MUSIC_KEY, musicOn ? "on" : "off"); } catch (e) {} musicUI(); };
+async function openMusic(){                                // {track, start, fade, close} ready to record
+  const ctx = new AudioContext({sampleRate: 44100});       // the file's own rate: the loop keeps its exact length
+  try {
+    if (!musicData) { const r = await fetch(new URL(MUSIC_URL, document.baseURI)); if (!r.ok) throw new Error("HTTP " + r.status);
+      musicData = await ctx.decodeAudioData(await r.arrayBuffer()); }
+    await ctx.resume();
+    const src = ctx.createBufferSource(), gain = ctx.createGain(), out = ctx.createMediaStreamDestination();
+    src.buffer = musicData; src.loop = true; gain.gain.value = 0; src.connect(gain).connect(out);
+    return { track: out.stream.getAudioTracks()[0], close: () => ctx.close(),
+      start: () => { src.start(); gain.gain.setValueAtTime(0, ctx.currentTime); gain.gain.linearRampToValueAtTime(MUSIC_GAIN, ctx.currentTime + 0.4); },
+      fade: s => { gain.gain.setValueAtTime(MUSIC_GAIN, ctx.currentTime); gain.gain.linearRampToValueAtTime(0, ctx.currentTime + s); } };
+  } catch (e) { ctx.close(); throw e; }
+}
+musicUI();
 function rr(c, x, y, w, h, r){ c.beginPath(); c.roundRect(x, y, w, h, r); }
 function fit(c, s, maxW){ if (c.measureText(s).width <= maxW) return s;
   while (s.length > 1 && c.measureText(s + "…").width > maxW) s = s.slice(0, -1); return s + "…"; }
@@ -1347,12 +1395,15 @@ function recUI(on, text){
   b.title = on ? "Detiene la grabación y descarga lo grabado hasta ahora" : b.dataset.title;
   for (const id of ["prev", "play", "next", "slider", "summary"]) $(id).disabled = on;
   document.querySelectorAll("#speeds .btn").forEach(x => x.disabled = on);
+  musicUI();
 }
 function flash(text){ recUI(false); $("recbadge").classList.add("on", "msg"); $("rectxt").textContent = text;
   setTimeout(() => { if (!rec) $("recbadge").classList.remove("on"); }, 4500); }
-function pickMime(){
-  for (const m of ["video/mp4;codecs=avc1", "video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm", "video/mp4"])
-    if (MediaRecorder.isTypeSupported(m)) return m;
+function pickMime(sound){
+  for (const m of ["video/mp4;codecs=avc1", "video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm", "video/mp4"]) {
+    const full = sound && m.includes("codecs") ? m + (m.includes("mp4") ? ",mp4a.40.2" : ",opus") : m;      // AAC in MP4: what X accepts
+    if (MediaRecorder.isTypeSupported(full)) return full;
+  }
   return "";
 }
 async function exportVideo(){
@@ -1361,29 +1412,34 @@ async function exportVideo(){
   if (!window.MediaRecorder || !HTMLCanvasElement.prototype.captureStream) { flash("Este navegador no puede grabar video (MediaRecorder)."); return; }
   if (preparing) return;
   preparing = true; $("exp").disabled = true;              // fonts and logos first (never longer than LOGO_TIMEOUT)
-  try { await document.fonts.ready; await loadLogos(); } catch (e) {} finally { preparing = false; $("exp").disabled = false; }
+  musicUI();
+  let music = null, muted = "";
+  try { await document.fonts.ready; await loadLogos(); } catch (e) {}
+  if (musicOn) try { music = await openMusic(); } catch (e) { muted = " · sin música (no se pudo cargar)"; console.warn("music", e); }
+  preparing = false; $("exp").disabled = false; musicUI();
   setPlaying(false);
   const E = document.createElement("canvas"); E.width = EW; E.height = EH;
-  const c = E.getContext("2d"), mime = pickMime(), ext = mime.includes("mp4") ? "mp4" : "webm";
+  const c = E.getContext("2d"), mime = pickMime(!!music), ext = mime.includes("mp4") ? "mp4" : "webm";
   compose(c, 0, 0, -1, OPEN.get(0), 0);
   const stream = E.captureStream(EXPORT_FPS);
+  if (music) stream.addTrack(music.track);
   let mr;
-  try { mr = new MediaRecorder(stream, mime ? {mimeType: mime, videoBitsPerSecond: EXPORT_BPS} : {videoBitsPerSecond: EXPORT_BPS}); }
-  catch (e) { flash("No se pudo iniciar la grabación: " + e.message); return; }
+  try { mr = new MediaRecorder(stream, {...(mime && {mimeType: mime}), videoBitsPerSecond: EXPORT_BPS, audioBitsPerSecond: EXPORT_AUDIO_BPS}); }
+  catch (e) { if (music) music.close(); flash("No se pudo iniciar la grabación: " + e.message); return; }
   const chunks = [];
   rec = {mr, stopping: false};
   mr.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
   mr.onstop = () => {
-    const r = rec; rec = null; stream.getTracks().forEach(tr => tr.stop());
+    const r = rec; rec = null; stream.getTracks().forEach(tr => tr.stop()); if (music) music.close();
     if (!chunks.length) { flash("No se grabó ningún fotograma."); show(cur); return; }
     const blob = new Blob(chunks, {type: mime || "video/webm"}), url = URL.createObjectURL(blob);
     const a = document.createElement("a"); a.href = url; a.download = `${D.away}_at_${D.home}_sim.${ext}`;
     document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
-    flash(`✅ Video ${r && r.stopping ? "guardado (detenido)" : "listo"}: ${a.download} (${(blob.size / 1048576).toFixed(1)} MB)`); show(cur);
+    flash(`✅ Video ${r && r.stopping ? "guardado (detenido)" : "listo"}: ${a.download} (${(blob.size / 1048576).toFixed(1)} MB)${muted}`); show(cur);
   };
-  mr.start(500);
+  mr.start(500); if (music) music.start();
   const t0rec = performance.now(), last = {kind: "card", card: "Final", ms: FINAL_MS, k: 1}; let i = 0, prev = null, ms = 0, sec = -1;
-  let outroAt = null;                                     // timestamp the closing sequence started
+  let outroAt = null, fading = false;                                     // timestamp the closing sequence started
   const mmss = ms => { const x = Math.floor(ms / 1000); return `${Math.floor(x / 60)}:${String(x % 60).padStart(2, "0")}`; };
   settled = -1; show(0, 0);
   const step = ts => {
@@ -1396,6 +1452,7 @@ async function exportVideo(){
       if (oe < EXPORT_OUTRO_FADE) composeAt(c, N - 1, last);
       c.setTransform(ES, 0, 0, ES, 0, 0); c.globalAlpha = Math.min(1, oe / EXPORT_OUTRO_FADE);
       drawOutro(c, Math.min(oe / 1000, OUTRO_DUR)); c.globalAlpha = 1; c.setTransform(1, 0, 0, 1, 0, 0);
+      if (music && !fading && oe >= OUTRO_DUR * 1000) { fading = true; music.fade(EXPORT_OUTRO_TAIL / 1000 - 0.3); }     // over the held last frame
       if (oe >= OUTRO_DUR * 1000 + EXPORT_OUTRO_TAIL) { mr.stop(); return; }
       requestAnimationFrame(step); return;
     }
