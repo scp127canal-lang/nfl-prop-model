@@ -24,6 +24,7 @@ import json
 import math
 import re
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -266,12 +267,62 @@ def _compose(head: str, bodies: Sequence[str], tail: str) -> str:
     return fit
 
 
+# Editorial voice of FourthDown. Each game keeps its own opening (:func:`_rotate`). The "edge" and "value" ones claim
+# something, so they only enter the rotation when the numbers back it.
+OPENINGS = {
+    "en": {"market": ("How we see {a} vs. {h} playing out before kickoff — FourthDown vs. the market: ⬇️",
+                      "Breaking down {a} at {h} — our projections vs. the current lines: ⬇️",
+                      "{a} at {h}: here's where we land next to the betting market: ⬇️"),
+           "edge": ("Where our model sees the edge in {a} vs. {h}: ⬇️",),
+           "no_market": ("How we see {a} vs. {h} playing out before kickoff: ⬇️", "Breaking down {a} at {h} — our projections: ⬇️",
+                         "{a} at {h}: here's what we expect: ⬇️")},
+    "es": {"market": ("Así proyectamos el {a} vs. {h} antes del kickoff — FourthDown frente al mercado: ⬇️",
+                      "Radiografía de {a} en {h} — nuestras proyecciones vs. las líneas actuales: ⬇️",
+                      "{a} en {h}: lo que vemos nosotros y lo que dicen las casas: ⬇️"),
+           "edge": ("Dónde ve ventaja nuestro modelo en el {a} vs. {h}: ⬇️",),
+           "no_market": ("Así proyectamos el {a} vs. {h} antes del kickoff: ⬇️", "Radiografía de {a} en {h} — nuestras proyecciones: ⬇️",
+                         "{a} en {h}: esto es lo que esperamos: ⬇️")}}
+CLOSINGS = {"en": ("How the game script breaks down:", "The ways this one could go:", "What kind of game to expect:"),
+            "es": ("Así se reparten los escenarios del partido:", "Los caminos que puede tomar este partido:", "Qué tipo de partido esperar:")}
+# carousel: (one pick, several, several when the four lines are too long for it)
+CAROUSEL_OPENINGS = {
+    "en": {"value": (("{k} spot where our projections see real value on today's board: ⬇️", "{k} spots where our projections see real value on today's board: ⬇️",
+                      "{k} spots where we see real value today: ⬇️"),
+                     ("{k} player prop standing out in our matchup model today: ⬇️", "{k} player props standing out in our matchup model today: ⬇️",
+                      "{k} props standing out in our model today: ⬇️"),
+                     ("{k} number we think the books have a little off today: ⬇️", "{k} numbers we think the books have a little off today: ⬇️",
+                      "{k} lines that look a little off to us: ⬇️")),
+           "plain": (("{k} player prop we're watching today — our number next to the market's: ⬇️", "{k} player props we're watching today — our numbers next to the market's: ⬇️",
+                      "{k} props we're watching today: ⬇️"),
+                     ("{k} prop on our radar, and how it stacks up against the line: ⬇️", "{k} props on our radar, and how they stack up against the lines: ⬇️",
+                      "{k} props on our radar today: ⬇️"),
+                     ("A closer look at {k} player prop on today's board: ⬇️", "A closer look at {k} player props on today's board: ⬇️",
+                      "A closer look at {k} props: ⬇️"))},
+    "es": {"value": (("{k} jugada donde nuestras proyecciones ven valor real en la cartelera de hoy: ⬇️", "{k} jugadas donde nuestras proyecciones ven valor real en la cartelera de hoy: ⬇️",
+                      "{k} jugadas donde vemos valor hoy: ⬇️"),
+                     ("{k} player prop que destaca hoy en nuestro modelo de enfrentamientos: ⬇️", "{k} player props que destacan hoy en nuestro modelo de enfrentamientos: ⬇️",
+                      "{k} props que destacan hoy: ⬇️"),
+                     ("{k} línea que, para nosotros, las casas tienen algo desajustada hoy: ⬇️", "{k} líneas que, para nosotros, las casas tienen algo desajustadas hoy: ⬇️",
+                      "{k} líneas que vemos desajustadas: ⬇️")),
+           "plain": (("{k} player prop que seguimos hoy — nuestro número frente al del mercado: ⬇️", "{k} player props que seguimos hoy — nuestros números frente a los del mercado: ⬇️",
+                      "{k} props que seguimos hoy: ⬇️"),
+                     ("{k} prop en nuestro radar y cómo queda frente a la línea: ⬇️", "{k} props en nuestro radar y cómo quedan frente a las líneas: ⬇️",
+                      "{k} props en nuestro radar hoy: ⬇️"),
+                     ("Una mirada a fondo a {k} player prop de la cartelera de hoy: ⬇️", "Una mirada a fondo a {k} player props de la cartelera de hoy: ⬇️",
+                      "Una mirada a {k} props de hoy: ⬇️"))}}
+
+
+def _rotate(options: Sequence[Any], game_id: str, post: str) -> Any:
+    """The game's own option for ``post``: always the same for a game, spread evenly between games."""
+    return options[zlib.crc32(f"{post}|{game_id}".encode()) % len(options)]
+
+
 def _versus(p: float, market: float | None) -> str:
     return _p(p) + (f" vs {_p(market)}" if _ok(market) else "")
 
 
 def _post_summary(d: ThreadData, es: bool) -> str:
-    """The hook: every line is our share of the simulations against the market's probability without vig."""
+    """The hook: every line is our share of the simulated games against the devigged market's probability."""
     x, mk = d.dist(), d.market
     home_fav = x["p_home"] >= x["p_away"]
     fav, pf, pm = (d.home, x["p_home"], mk.get("p_home")) if home_fav else (d.away, x["p_away"], mk.get("p_away"))
@@ -291,20 +342,15 @@ def _post_summary(d: ThreadData, es: bool) -> str:
     lines += [(f"{q['name']} {q['side']}{q['line']:g} {STAT_LABEL['en'][q['stat']]}: {_versus(q['prob'], q['market'])}", 1 + i)
               for i, q in enumerate(props)]
     priced = [100 * abs(p - m) for p, m in gaps if _ok(m)]
-    a, h, n = team_name(d.away), team_name(d.home), f"{x['n']:,}"
-    edge = bool(props) or max(priced, default=0) >= PUBLISH_EDGE_PCT[0]
-    if es:
-        first = (f"No todos los juegos muestran ventaja clara. {'En' if edge else 'Tampoco'} {a} @ {h}" +
-                 (" sí vemos diferencias." if edge else ".")) if priced else f"{a} @ {h}, jugado {n} veces."
-        ours = f"Nuestras {n} sims" + (" vs. las casas (sin vig): ⬇️" if priced else ": ⬇️")
-    else:
-        first = (f"Not every game shows a clear edge. {'In' if edge else 'Neither does'} {a} @ {h}" +
-                 (" we do see gaps." if edge else ".")) if priced else f"{a} @ {h}, played {n} times."
-        ours = f"Our {n} sims" + (" vs. the books (no vig): ⬇️" if priced else ": ⬇️")
-    rows = [(first, 0)]
+    say = OPENINGS["es" if es else "en"]
+    edge = bool(props) or any(in_publish_band(g) for g in priced)
+    opening = _rotate(say["no_market"] if not (priced or props) else say["market"] + (say["edge"] if edge else ()), d.game_id, "summary")
+    rows = [(opening.format(a=team_name(d.away), h=team_name(d.home)), 0)]
+    if opening in say["edge"]:                               # the other openings already say what the two numbers are
+        rows.append(("Nuestro % vs. el del mercado" if es else "Our % vs. the market's", 8))
     if d.out:
         rows.append((f"{'Sin' if es else 'Without'} {_names([d.name(p) for p in d.out], 'y' if es else 'and')}.", 0))
-    rows += [(ours, 0), ("", 0), *lines, ("", 0),
+    rows += [("", 0), *lines, ("", 0),
              ("🎬 " + ("El partido típico, en video" if es else "The typical game, on video"), 9)]
     return fit_lines(rows)
 
@@ -315,7 +361,7 @@ def build_what_if_tweet(d: ThreadData, es: bool) -> str:
     two simulated games differ by luck far more than by one absence."""
     if not d.out:
         s, a, h = d.snap, team_name(d.away), team_name(d.home)
-        rows = [(f"{'Así termina la simulación típica' if es else 'How the typical simulation ends'}: {a} {s.away_score}, {h} {s.home_score}.", 0),
+        rows = [(f"{'Así termina nuestro partido típico' if es else 'How our typical game ends'}: {a} {s.away_score}, {h} {s.home_score}.", 0),
                 ("", 0), (f"{'Los que más cerca están de anotar' if es else 'The likeliest to find the end zone'}:", 0)]
         rows += [(f"• {ss.short_name(t['name'])} ({team_name(t['team'])}): {_p(t['prob'])}", max(0, i - 1))
                  for i, t in enumerate(td_chances(d.sim, 5))]
@@ -325,11 +371,11 @@ def build_what_if_tweet(d: ThreadData, es: bool) -> str:
     plural = len(d.out) > 1
     card = card_data(d)
     rows = [(f"{'¿Y si' if es else 'What if'} {who} {('no juegan' if plural else 'no juega') if es else ('sit' if plural else 'sits')}? "
-             + ("Así queda la simulación típica:" if es else "Here is how the typical simulation ends:"), 0),
+             + ("Así queda nuestro partido típico:" if es else "Here's how our typical game ends:"), 0),
             (f"{team_name(d.away)} {card['score']['away']}, {team_name(d.home)} {card['score']['home']}", 0), ("", 0)]
     tds = {t["gsis_id"]: _p(t["prob"]) for t in card["tds"]}
     for i, (pid, kind) in enumerate(card["featured"]):
-        chance = "" if kind == "pressure" else f" ({'anota en' if es else 'scores in'} {tds[pid]} {'de las' if es else 'of'} sims)"
+        chance = "" if kind == "pressure" else f" ({tds[pid]} {'de anotar' if es else 'to score'})"
         rows.append((f"• {d.name(pid)}: {', '.join(_stat_line(card['box'][pid], kind, es))}{chance}", i))
     rows += [("", 0), ("📊 " + ("El box score completo, en la imagen" if es else "Full box score in the image"), 5)]
     return fit_lines(rows)
@@ -344,11 +390,16 @@ def _stat_line(b: Mapping[str, int], kind: str, es: bool) -> list[str]:
     return [_n(b["car"], *(("acarreo", "acarreos") if es else ("carry", "carries"))), f"{b['rush_yds']} yds", f"{b['rush_td']} TD"]
 
 
+# how each of posts 3 to 5 introduces the video's line; it always says that the game is simulated
+VIDEO_LEAD = {"es": {"pressure": "En nuestro partido simulado", "receiving": "En el partido que simulamos", "rushing": "En el video de nuestra simulación"},
+              "en": {"pressure": "In our simulated game", "receiving": "In the game we simulated", "rushing": "In our simulation video"}}
+
+
 def _video(d: ThreadData, team: str, pid: str, kind: str, es: bool) -> str:
     """What he did in the replayed game, word for word from its box score."""
     b = box_line(d.snap, d.side(team), pid)
     yd = lambda k: _n(k, "yarda" if es else "yard", "yardas" if es else "yards")  # noqa: E731
-    conj, head = ("y", "En la simulación típica") if es else ("and", "In the typical simulation")
+    conj, head = "y" if es else "and", VIDEO_LEAD["es" if es else "en"][kind]
     if kind == "pressure":
         parts = [f"{b['cmp']}/{b['att']}", yd(b["pass_yds"]), f"{b['pass_td']} TD", f"{b['int']} INT",
                  _n(b["sk"], "sack", "sacks")]
@@ -446,15 +497,15 @@ def _matchup(d: ThreadData, team: str, kind: str, es: bool) -> tuple[float, str,
 
 
 def _projection(d: ThreadData, team: str, kind: str, es: bool) -> tuple[float, str, str] | None:
-    """Fallback without a usable defensive metric: the simulated range next to the video line."""
+    """Fallback without a usable defensive metric: the simulated median and 10-90% range next to the video line."""
     pid, stat = _leader(d, team, kind), LEADER_STAT[kind]
     if pid is None or stat not in d.sim.stats[pid]:
         return None
     lo, mid, hi = np.percentile(d.sim.sample(pid, stat), [10, 50, 90])
     who, foe, unit = d.name(pid), team_name(d.home if team == d.away else d.away), _YARDS["es" if es else "en"][stat]
     head = f"📈 Qué esperar de {who} contra los {foe}" if es else f"📈 What to expect from {who} against the {foe}"
-    fact = (f"Mediana de {mid:.0f} {unit} en {d.sim.n_trials:,} simulaciones; 8 de cada 10 caen entre {lo:.0f} y {hi:.0f}." if es
-            else f"A median of {mid:.0f} {unit} across {d.sim.n_trials:,} simulations; 8 in 10 land between {lo:.0f} and {hi:.0f}.")
+    fact = (f"Proyectamos unas {mid:.0f} {unit}, con un rango realista de {lo:.0f} a {hi:.0f}." if es
+            else f"We project about {mid:.0f} {unit}, with a realistic range of {lo:.0f} to {hi:.0f}.")
     form = _recent_form(d, pid, stat, es)
     return 0.0, pid, _compose(head, ([f"{fact} {who} {form}."] if form else []) + [fact], _video(d, team, pid, kind, es))
 
@@ -476,12 +527,13 @@ def _post_distribution(d: ThreadData, es: bool) -> str:
     m = x["margin"]
     who = h if m > 0 else a
     margin = ("empate" if es else "tie") if m == 0 else f"{who} {'por' if es else 'by'} {abs(m):g}"
+    head = "📊 " + _rotate(CLOSINGS["es" if es else "en"], d.game_id, "distribution")
     if es:
-        rows = [f"📊 En las {x['n']:,} simulaciones:", "", f"• Partido de 1 posesión: {_p(x['one_score'])}",
+        rows = [head, "", f"• Partido de 1 posesión: {_p(x['one_score'])}",
                 f"• {h} ganan por 14+: {_p(x['home_14'])}", f"• {a} ganan por 7+: {_p(x['away_7'])}",
                 f"• Margen típico: {margin}", f"• Total típico: {x['total']:g} puntos"]
     else:
-        rows = [f"📊 Across the {x['n']:,} simulations:", "", f"• One-score game: {_p(x['one_score'])}",
+        rows = [head, "", f"• One-score game: {_p(x['one_score'])}",
                 f"• {h} win by 14+: {_p(x['home_14'])}", f"• {a} win by 7+: {_p(x['away_7'])}",
                 f"• Typical margin: {margin}", f"• Typical total: {x['total']:g} points"]
     return fit_lines([(r, 0) for r in rows])
@@ -1417,35 +1469,29 @@ CAROUSEL_STAT = {"pass_yds": ("yardas de pase", "passing yards"), "pass_tds": ("
 
 
 def build_props_carousel_tweet(cards: Sequence[PropCard], lang: str = "es") -> str:
-    """The post that carries the images: one line per pick, our share of the simulations against the market's
-    devigged ("implied") probability.
+    """The post that carries the images: one line per pick, our share of the simulated games against the
+    devigged market's probability.
 
-    The fullest version that fits in 280 characters. What gives way, in this order: the closing line, "implied"
+    The fullest version that fits in 280 characters. What gives way, in this order: the closing line, "market"
     after the first line, first names, the long headline, the bullets, the odds and, only with four very
     long lines, the market (both are on the cards). Market names are never abbreviated."""
     if not cards:
         raise ValueError("no props selected")
-    es, n, k = lang == "es", f"{len(cards[0].samples):,}", len(cards)
+    es, k = lang == "es", len(cards)
     value = all(c.fair_prob is not None and c.prob() > c.fair_prob for c in cards)         # hand-picked props may not have any
-    if es:
-        noun = "jugadas" if k > 1 else "jugada"
-        heads = [f"{k} {noun} donde nuestras {n} sims ven valor real hoy: ⬇️", f"{k} {noun} con valor real en nuestras {n} sims: ⬇️",
-                 f"{k} {noun} con valor en {n} sims: ⬇️"] if value else \
-            [f"{k} {noun} del día: nuestras {n} sims frente al mercado: ⬇️", f"{k} {noun} en {n} sims: ⬇️"]
-        feet = ["Hit rates, ventajas del duelo y líneas alternativas en cada tarjeta 👇", "El análisis, en cada tarjeta 👇", ""]
-    else:
-        noun = "spots" if k > 1 else "spot"
-        heads = [f"{k} {noun} where our {n} sims see real value on the board today: ⬇️", f"{k} {noun} where our {n} sims see real value today: ⬇️",
-                 f"{k} {noun} with real value in our {n} sims: ⬇️"] \
-            if value else [f"{k} {noun} on the board: our {n} sims against the market: ⬇️", f"{k} {noun} in our {n} sims: ⬇️"]
-        feet = ["Full hit rates, matchup edges & alt lines inside each card 👇", "Full breakdown inside each card 👇", ""]
+    group = CAROUSEL_OPENINGS[lang]["value" if value else "plain"]
+    ids = "|".join(sorted({c.game_id for c in cards}))
+    one, *several = _rotate(group, ids, "carousel")
+    heads = [h.format(k=k) for h in (several if k > 1 else [one])]
+    feet = ["Hit rates, ventajas del duelo y líneas alternativas en cada tarjeta 👇", "El análisis, en cada tarjeta 👇", ""] if es else \
+        ["Full hit rates, matchup edges & alt lines inside each card 👇", "Full breakdown inside each card 👇", ""]
     side = {"Over": "Más de", "Under": "Menos de"} if es else {"Over": "Over", "Under": "Under"}
 
     def line(i: int, c: PropCard, full: bool, every: bool, odds: bool, dot: str, market: bool) -> str:
         who = c.player if full else ss.short_name(c.player)
         text = f"{dot}{who} {side[c.side]} {_num(c.line)} {CAROUSEL_STAT[c.stat][0 if es else 1]}" + (f" ({_american(c.american)})" if odds else "")
-        implied = (" implícito" if es else " implied") if every or i == 0 else ""
-        return f"{text} — {_p(c.prob())}" + (f" vs {_p(c.fair_prob)}{implied}" if market and c.fair_prob is not None else "")
+        source = (" del mercado" if es else " market") if every or i == 0 else ""
+        return f"{text} — {_p(c.prob())}" + (f" vs {_p(c.fair_prob)}{source}" if market and c.fair_prob is not None else "")
 
     for market, odds, dot, head, full, every, foot in itertools.product((True, False), (True, False), ("• ", ""), heads, (True, False), (True, False), feet):
         text = "\n\n".join(x for x in (head, "\n".join(line(i, c, full, every, odds, dot, market) for i, c in enumerate(cards)), foot) if x)

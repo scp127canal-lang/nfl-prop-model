@@ -26,6 +26,9 @@ from tests.test_models import build_db, enrich
 N = 2000
 
 
+JARGON = r"\b(sims|vig|implied|implícit\w*|median\w*)\b|\d,\d{3}|simulations|simulaciones"      # never in a post
+
+
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
     def boom(*a, **k):
@@ -124,9 +127,44 @@ def test_thread_has_six_posts_within_the_limit(which, lang, request):
     assert [p["kind"] for p in posts] == ["summary", "what_if" if d.out else "typical_box", "pass_rush", "coverage",
                                           "run_defense", "distribution"]
     assert all(p["text"] and so.tweet_length(p["text"]) <= 280 and not re.search(r"\bnan\b", p["text"].lower()) for p in posts)
-    video = "🎬 En la simulación típica: " if lang == "es" else "🎬 In the typical simulation: "
-    assert all(video in p["text"] for p in posts[2:5])
-    assert f"{N:,}" in posts[0]["text"] and f"{N:,}" in posts[5]["text"]    # the real number of trials
+    leads = [f"🎬 {x}: " for x in so.VIDEO_LEAD[lang].values()]
+    assert len(set(leads)) == 3 and all(v in p["text"] for v, p in zip(leads, posts[2:5]))
+    assert not re.search(JARGON, "\n".join(p["text"] for p in posts), re.I)
+
+
+@pytest.mark.parametrize("lang", ["es", "en"])
+def test_openings_rotate_by_game_and_only_claim_an_edge_that_exists(data, cards, lang):
+    longest = dict(away="WAS", home="TB")                                             # Commanders, Buccaneers
+    sim = dataclasses.replace(data.sim, teams={longest[k]: data.sim.teams[getattr(data, k)] for k in longest})
+    x = data.dist()
+    fair = {"p_home": x["p_home"], "p_away": x["p_away"], "p_home_cover": x["home_cover"], "p_over": x["over"]}
+    say, seen = so.OPENINGS[lang], {}
+    for kind, market, allowed in (("edge", data.market | fair | {"p_over": x["over"] - 0.06}, say["market"] + say["edge"]),
+                                  ("even", data.market | fair, say["market"]),
+                                  ("far", data.market | fair | {"p_over": x["over"] - 0.3}, say["market"]),    # model error, not an edge
+                                  ("none", {}, say["no_market"])):
+        firsts, lasts = [], []
+        for i in range(60):
+            d = dataclasses.replace(data, game_id=f"2026_{i // 16 + 1:02d}_{i}", **longest, sim=sim, market=market, lines=None)
+            one, six = so._post_summary(d, lang == "es"), so._post_distribution(d, lang == "es")
+            assert one == so._post_summary(d, lang == "es") and max(map(so.tweet_length, (one, six))) <= 280
+            assert not re.search(JARGON, one + six, re.I)
+            firsts.append(one.split("\n")[0])
+            lasts.append(six.split("\n")[0])
+        assert set(firsts) == {o.format(a="Commanders", h="Buccaneers") for o in allowed}
+        assert set(lasts) == {f"📊 {c}" for c in so.CLOSINGS[lang]}
+        seen[kind] = max(firsts.count(f) for f in set(firsts))
+    assert max(seen.values()) <= 32                                                   # no opening takes over
+    long = [dataclasses.replace(cards[0], player=n, stat=s, line=14.5, american=-115) for n, s in (
+        ("Jacory Croskey-Merritt", "rush_attempts"), ("Marquez Valdes-Scantling", "reception_yds"),
+        ("JuJu Smith-Schuster", "receptions"), ("Trevor Lawrence", "pass_interceptions"))]
+    for fair_prob, kind in ((0.0, "value"), (1.0, "plain")):
+        posts = [so.build_props_carousel_tweet([dataclasses.replace(c, game_id=f"2026_17_{i}", fair_prob=fair_prob) for c in long], lang)
+                 for i in range(60)]
+        assert len({p.split("\n")[0] for p in posts}) >= 3 and max(map(so.tweet_length, posts)) <= 280    # varied even when short
+        used = {so.build_props_carousel_tweet([dataclasses.replace(cards[0], game_id=f"2026_17_{i}", fair_prob=fair_prob)], lang).split("\n")[0]
+                for i in range(60)}
+        assert used == {o[0].format(k=1) for o in so.CAROUSEL_OPENINGS[lang][kind]}
 
 
 def test_summary_and_distribution_match_the_simulation(data):
@@ -140,9 +178,9 @@ def test_summary_and_distribution_match_the_simulation(data):
     assert f"{so.team_name(data.home)} cubren -2.5: {100 * np.mean(m > 2.5):.0f}% vs 50%" in one
     over = np.mean(t[t != 44.5] > 44.5)
     assert f"{'Over' if over >= 0.5 else 'Under'} 44.5: {100 * max(over, 1 - over):.0f}% vs 50%" in one
-    assert "No todos los juegos muestran ventaja clara" in one and "sims vs. las casas (sin vig): ⬇️" in one
+    assert so.team_name(data.home) in one.split("\n")[0] and one.split("\n")[0].endswith(": ⬇️")
     english = so.build_thread(data, "en")[0]["text"]
-    assert f"{so.team_name(fav)} win: {100 * p:.0f}% vs {mk}" in english and "Not every game shows a clear edge" in english
+    assert f"{so.team_name(fav)} win: {100 * p:.0f}% vs {mk}" in english
     assert f"Partido de 1 posesión: {100 * np.mean(np.abs(m) <= 8):.0f}%" in six
     assert f"ganan por 14+: {100 * np.mean(m >= 14):.0f}%" in six and f"ganan por 7+: {100 * np.mean(m <= -7):.0f}%" in six
     assert f"Total típico: {np.median(t):g} puntos" in six
@@ -153,7 +191,7 @@ def test_video_line_is_the_players_exact_box_score(data):
     b = data.snap.box_score["away"].get(pid) or [0] * 12
     f = dict(zip(ss.BOX_FIELDS, b))
     line = so._video(data, data.away, pid, "receiving", True)
-    assert line.startswith(f"🎬 En la simulación típica: {f['rec']} recepci") and f"{f['rec_yds']} yarda" in line and line.endswith(f"y {f['rec_td']} TD.")
+    assert line.startswith(f"🎬 En el partido que simulamos: {f['rec']} recepci") and f"{f['rec_yds']} yarda" in line and line.endswith(f"y {f['rec_td']} TD.")
     qb = so._leader(data, data.away, "pressure")
     sacks = sum(p["play_type"] == "sack" and p["possession"] == "away" for p in data.snap.plays)
     assert so.box_line(data.snap, "away", qb)["sk"] == sacks
@@ -217,7 +255,7 @@ def test_thread_still_has_six_posts_without_defense_or_market(data):
     d = dataclasses.replace(data, sim=dataclasses.replace(data.sim, scheme={}), rush_def={}, lines=None,
                             market=so.game_market(pd.DataFrame(), data.game_id))
     posts = so.build_thread(d, "es")
-    assert len(posts) == 6 and " vs" not in posts[0]["text"] and all("Mediana de" in p["text"] for p in posts[2:5])
+    assert len(posts) == 6 and " vs" not in posts[0]["text"] and all("Proyectamos unas" in p["text"] for p in posts[2:5])
 
 
 def test_posts_name_teams_by_their_nickname_and_tell_the_recent_form(data, what_if):
@@ -680,21 +718,22 @@ def test_carousel_tweet_reads_naturally_and_fits(cards):
         samples=np.where(np.arange(10_000) < 10_000 * p, line + (1 if side == "Over" else -1), line + (-1 if side == "Over" else 1)))
     four = [make("Sam Darnold", "pass_completions", "Over", 19.5, -104, .48, .57), make("Trevor Lawrence", "pass_interceptions", "Over", .5, 109, .46, .54),
             make("Jacory Croskey-Merritt", "rush_attempts", "Under", 14.5, -119, .52, .59), make("Chase Brown", "receptions", "Under", 3.5, -160, .59, .66)]
+    openings = lambda lang, kind, k=4: [h.format(k=k) for o in so.CAROUSEL_OPENINGS[lang][kind] for h in (o[1:] if k > 1 else o[:1])]  # noqa: E731
     en, es = (so.build_props_carousel_tweet(four, x) for x in ("en", "es"))
-    assert "where our 10,000 sims see real value" in en and "Darnold Over 19.5 completions (-104) — 57% vs 48% implied" in en
+    assert en.split("\n")[0] in openings("en", "value") and "Darnold Over 19.5 completions (-104) — 57% vs 48% market" in en
     assert "Croskey-Merritt Under 14.5 rush attempts (-119) — 59% vs 52%" in en
-    assert es.startswith("4 jugadas con valor") and "Darnold Más de 19.5 pases completos (-104) — 57% vs 48% implícito" in es
+    assert es.split("\n")[0] in openings("es", "value") and "Darnold Más de 19.5 pases completos (-104) — 57% vs 48% del mercado" in es
     assert "Brown Menos de 3.5 recepciones (-160) — 66% vs 59%" in es
     two = so.build_props_carousel_tweet(four[:2], "en")                             # room for everything
-    assert "• Trevor Lawrence Over 0.5 INTs (+109) — 54% vs 46% implied" in two and two.endswith("alt lines inside each card 👇")
+    assert "• Trevor Lawrence Over 0.5 INTs (+109) — 54% vs 46% market" in two and two.endswith("alt lines inside each card 👇")
     against = so.build_props_carousel_tweet([make("Sam Darnold", "pass_yds", "Over", 219.5, -110, .5, .4)], "en")
-    assert "value" not in against and "40% vs 50% implied" in against               # no claim the numbers do not back
+    assert against.split("\n")[0] in openings("en", "plain", 1) and "40% vs 50% market" in against               # no claim the numbers do not back
     for stat in so.PROP_CARD_STATS:
         for lang in ("es", "en"):
             for k in (1, 2, 3, 4):
               for p in (.59, .4):
                 text = so.build_props_carousel_tweet([make("Jacory Croskey-Merritt", stat, "Under", 114.5, -119, .52, p)] * k, lang)
-                assert so.tweet_length(text) <= 280 and "vig" not in text and not re.search(r"\b(comp|rec|att)\b", text)
+                assert so.tweet_length(text) <= 280 and not re.search(JARGON, text, re.I) and not re.search(r"\b(comp|rec|att)\b", text)
 
 
 def test_props_pack_is_one_post_with_every_image(cards, tmp_path, capsys):

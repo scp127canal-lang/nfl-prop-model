@@ -707,10 +707,10 @@ def test_thread_studio_tab_builds_six_posts_and_the_package(env, no_network, mon
     at.run()
     assert not at.exception, [e.value for e in at.exception]
     posts = lambda: [t.value for t in at.text_area if str(t.key).startswith("thread_")]  # noqa: E731
-    assert len(posts()) == 6 and "Nuestras" in posts()[0]
+    assert len(posts()) == 6 and " ganan: " in posts()[0] and "10,000" not in posts()[0]
     assert at.selectbox(key="thread_game").value == env["game_id"]
     at.segmented_control(key="thread_lang").set_value("English").run()
-    assert not at.exception and len(posts()) == 6 and "Our " in posts()[0]
+    assert not at.exception and len(posts()) == 6 and " win: " in posts()[0]
     at.text_area[0].set_value("x" * 281).run()                    # too long: flagged, package blocked
     assert any("281/280" in e.value for e in at.error)
     at.button(key="thread_open_snap").click().run()
@@ -757,8 +757,8 @@ def test_prop_infographics_are_generated_from_the_button_only(env, no_network, m
     assert not at.exception, [e.value for e in at.exception]
     assert len(drawn) == 2 and any("Pack de 2 Infografías" in b.label for b in at.get("download_button"))
     hook = [t for t in at.text_area if str(t.key).startswith("props_hook_")]
-    assert len(hook) == 1 and "2 jugadas" in hook[0].value
+    assert len(hook) == 1 and " 2 " in f" {hook[0].value}" and "Más de" in hook[0].value
     at.segmented_control(key="props_lang").set_value("English").run()
-    assert len(drawn) == 2 and "2 spots" in at.text_area[0].value            # a rerun does not draw again
+    assert len(drawn) == 2 and "Over" in at.text_area[0].value            # a rerun does not draw again
     at.multiselect(key="prop_picks").set_value([]).run()
     assert at.button(key="props_make").disabled and any("cambiaron" in w.value for w in at.warning) and no_network == []
