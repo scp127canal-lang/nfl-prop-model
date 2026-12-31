@@ -34,7 +34,7 @@ import numpy as np
 import pandas as pd
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from src.app.snap_replay_component import team_colors, team_name
+from src.app.snap_replay_component import BRAND, team_colors, team_name
 from src.app.team_logos import team_logo_url
 from src.evaluation import devig as dv
 from src.models import game_sim as gs
@@ -541,6 +541,15 @@ def _cut(draw: ImageDraw.ImageDraw, text: str, font, width: float) -> str:
     return text + "…"
 
 
+def _signature(dr: ImageDraw.ImageDraw, x: float, y: float, size: int) -> float:
+    """The FourthDown signature on a dark footer, left-aligned at ``x`` and centred on ``y``; returns its right end."""
+    font = _font("Teko", size, 700)
+    for text, color in BRAND:
+        dr.text((x, y), text, font=font, fill=color, anchor="lm")
+        x += dr.textlength(text, font=font)
+    return x
+
+
 def card_title(d: ThreadData) -> str:
     if not d.out:
         return "TYPICAL GAME SIM"
@@ -685,7 +694,8 @@ def box_score_card(d: ThreadData, logo: Callable[[str], bytes | None] = lambda u
         dr.text((x + cw - 14, y + 30), _p(t["prob"]), font=teko(38), fill=_readable(c), anchor="rm")
         dr.rounded_rectangle((x + 14, y + 54, x + cw - 14, y + 62), 4, fill="#222A37")
         dr.rounded_rectangle((x + 14, y + 54, x + 14 + max(8, (cw - 28) * min(t["prob"], 1)), y + 62), 4, fill=_rgb(c))
-    dr.text((W / 2, H - 20), data["note"], font=inter(16, 500), fill=MUTED, anchor="mm")
+    end = _signature(dr, 40, H - 17, 34)
+    dr.text((W - 40, H - 20), data["note"], font=_shrink_text(dr, data["note"], "Inter", 16, 500, W - 60 - end), fill=MUTED, anchor="rm")
     out = io.BytesIO()
     img.save(out, "PNG", optimize=True)
     return out.getvalue()
@@ -1389,7 +1399,7 @@ def render_prop_infographic_png(card: PropCard, fetch: Callable[[str], bytes | N
 
     # ---- footer
     dr.rectangle((0, H - 44, W, H), fill=INK)
-    dr.text((M, H - 19), "NFL +EV MODEL", font=teko(30), fill="#FFFFFF", anchor="lm")
+    _signature(dr, M, H - 19, 34)
     dr.text((R, H - 22), "Model estimates from simulations, not guarantees · 21+", font=inter(18, 600), fill="#AAB2C0", anchor="rm")
     out = io.BytesIO()
     img.save(out, "PNG", optimize=True)

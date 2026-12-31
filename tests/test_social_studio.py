@@ -745,3 +745,17 @@ def test_prop_pool_recommends_realistic_edges_with_a_favorable_matchup():
     assert set(pool["selection_key"]) == {"a1", "a2", "b1", "c1", "d1", "e1", "h1", "i1", "j1", "k1", "m1"}        # by hand, all of them
     assert state.prop_pool(pd.DataFrame(rows), 1, lean)[1] == ["a2"] and state.prop_pool(pd.DataFrame(rows))[1] == []
     assert pool.set_index("selection_key").loc["d1", ["stat", "pick_side", "line"]].tolist() == ["anytime_td", "Over", 0.5]
+
+
+def test_every_card_and_closing_screen_is_signed_fourthdown(data, what_if, cards):
+    green, white = (16, 185, 129), (255, 255, 255)
+    assert sr.BRAND == (("Fourth", "#FFFFFF"), ("Down", "#10B981"))
+    for png in (so.box_score_card(data), so.box_score_card(what_if), so.render_prop_infographic_png(cards[0])):
+        im = Image.open(io.BytesIO(png)).convert("RGB")
+        foot = np.asarray(im.crop((0, im.height - 40, 260, im.height)))
+        where = [np.flatnonzero((foot == c).all(axis=2).any(axis=0)) for c in (white, green)]
+        assert all(len(w) > 20 for w in where) and where[0].max() < where[1].min()          # white "Fourth", then green "Down"
+    html = sr.replay_html(data.snap)
+    assert 'const BRAND = [["Fourth","#FFFFFF"],["Down","#10B981"]];' in html
+    outro = html.split("function drawOutro(c, el){", 1)[1].split("\n}", 1)[0]
+    assert outro.rstrip().endswith("signature(c);")                                         # over the three screens, live and in the video

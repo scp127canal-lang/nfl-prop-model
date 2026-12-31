@@ -75,6 +75,7 @@ from src.models import snap_sim as ss
 logger = logging.getLogger(__name__)
 
 HEIGHT = 780
+BRAND = (("Fourth", "#FFFFFF"), ("Down", "#10B981"))      # signature of the closing screens and of every PNG card: text, colour
 MUSIC_FILE = Path(__file__).resolve().parents[2] / "assets" / "audio" / "nfl_bg_music.wav"   # scripts/generate_broadcast_music.py
 MUSIC_GAIN = 0.22                # background level in the exported video
 # Primary / secondary colours (hex) by nflverse abbreviation
@@ -150,7 +151,7 @@ def music_url(path: Path = MUSIC_FILE) -> str:
 def replay_html(game: ss.SnapGame, height: int = HEIGHT, music: str = "") -> str:
     """The whole player. ``music``: :func:`music_url`; without it the video has no sound and the switch is off."""
     return (_TEMPLATE.replace("__HEIGHT__", str(int(height))).replace("__MUSIC_GAIN__", str(MUSIC_GAIN))
-            .replace("__MUSIC__", _json_for_script(music)).replace("__DATA__", _json_for_script(replay_payload(game))))
+            .replace("__MUSIC__", _json_for_script(music)).replace("__BRAND__", _json_for_script(BRAND)).replace("__DATA__", _json_for_script(replay_payload(game))))
 
 
 def render_snap_replay(game: ss.SnapGame, height: int = HEIGHT) -> None:
@@ -1570,7 +1571,7 @@ function finalRows(side){
 function outroBox(c, el){                        // screen 2: full box score
   const fin = P[N - 1], rel = el - OUTRO_S1;
   ttl(c, "Box score", LW / 2, 62, 34, "#E9EEF5");
-  const used = s => finalRows(s).reduce((n, [, rows]) => n + 44 + 31 * Math.max(rows.length, 1), 0), f = Math.min(1, 680 / Math.max(used("away"), used("home")));
+  const used = s => finalRows(s).reduce((n, [, rows]) => n + 44 + 31 * Math.max(rows.length, 1), 0), f = Math.min(1, 650 / Math.max(used("away"), used("home")));
   for (const [side, x0] of [["away", 110], ["home", 850]]) {   // f: rows tighten when a team used many players
     const w = 640; let y = 130;
     if (logos[side]) drawLogo(c, side, x0 + 21, y, 42); else badge(c, side, x0 + 21, y, 42);
@@ -1612,12 +1613,20 @@ function outroSims(c, el){                       // screen 3: across all N sims,
     c.fillText("Spread from the model (no market line)", LW / 2, 720); }
   c.globalAlpha = 1;
 }
+const BRAND = __BRAND__;                                   // [text, colour] pieces of the signature
+function signature(c){                           // foot of the three screens
+  c.save(); c.font = `700 40px ${TEKO}`; c.textAlign = "left"; c.textBaseline = "middle"; track(c, 1);
+  let x = LW / 2 - BRAND.reduce((w, [s]) => w + c.measureText(s).width, 0) / 2;
+  for (const [s, color] of BRAND) { c.fillStyle = color; c.fillText(s, x, 872); x += c.measureText(s).width; }
+  track(c, 0); c.restore();
+}
 function drawOutro(c, el){
   outroBg(c);
   const s1 = screenAlpha(el, 0, OUTRO_S1), s2 = screenAlpha(el, OUTRO_S1, OUTRO_S2), s3 = SUM ? screenAlpha(el, OUTRO_S2, OUTRO_DUR) : 0;
   if (s1 > 0) { c.save(); c.globalAlpha = s1; outroFinal(c, el); c.restore(); }
   if (s2 > 0) { c.save(); c.globalAlpha = s2; outroBox(c, el); c.restore(); }
   if (s3 > 0) { c.save(); c.globalAlpha = s3; outroSims(c, el); c.restore(); }
+  signature(c);
 }
 // live overlay
 const OV = $("outro"), ovc = OV.getContext("2d");
