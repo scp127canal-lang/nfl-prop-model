@@ -15,7 +15,9 @@ team's yards per play (bounded, :data:`YARDS_SCALE_BOUNDS`) so its mean points a
 ``TeamParams.pred_points``. ``scenario="typical"`` then looks, among up to ``MEDIAN_CANDIDATES`` games played in
 light mode (``fast_stats_only``), for one the favourite wins with both scores and every starter close to their
 ``game_sim`` medians (:func:`typical_bands`), and stops at the first (:func:`_pick_typical`);
-``"alternative"`` an upset; ``"random"`` keeps the first.
+``"dynamic"`` the closest to the median score and pace among a few, nothing else asked (:func:`_pick_dynamic`), with the
+starting receivers' jet sweeps; ``"alternative"`` an upset; ``"random"`` keeps the first. In all of them only each
+team's real rotation plays (``game_sim.rotation_only``).
 
 QB carries are anchored to game_sim: scrambles count against the QB's carry share (game_sim puts
 them in the team's carry pool) and every QB carry draws from his own yards-per-carry Gamma.
@@ -64,6 +66,7 @@ RB1_PENALTY = 0.10               # added to the typical cost when a team's RB1 i
 OUTLIER_SD = 1.5                 # and, for every player and stat (:func:`all_targets`), what exceeds this many game_sim SDs
 OUTLIER_PENALTY = 0.30           # from the median, per SD: no third receiver with 75 yards when his median is 20
 ALTERNATIVE_CANDIDATES = 150
+DYNAMIC_CANDIDATES = 100         # seeds of the dynamic scenario, chosen by score and plays alone
 # Typical-game loss (:func:`typical_loss`): every error is z = (x - game_sim median) / game_sim SD.
 TYPICAL_SCORE_WEIGHT = 0.15      # RMS z of the two final scores
 TYPICAL_PLAYER_WEIGHT = 0.85     # RMS z of the starters' key stats (:func:`starter_targets`)
@@ -75,7 +78,7 @@ KEY_STATS = {"pass_yds": "pass_yds", "pass_tds": "pass_td", "rush_yds": "rush_yd
              "receptions": "rec"}
 STAT_SD_FLOOR = {"pass_yds": 15.0, "pass_tds": 0.5, "rush_yds": 8.0, "reception_yds": 8.0, "receptions": 1.0}
 ALTERNATIVE_MAX_CANDIDATES = 200   # keep looking for an underdog win up to this many games
-SCENARIOS = ("typical", "alternative", "random")
+SCENARIOS = ("typical", "dynamic", "alternative", "random")
 CALIBRATION_PILOTS = 30
 YARDS_SCALE_BOUNDS = (0.85, 1.2)
 POINTS_ELASTICITY = 2.0          # % points per % yards per play (drives compound)
@@ -155,6 +158,7 @@ class SnapInputs:
     kick_returners: dict[str, list[tuple[str, str]]] = field(default_factory=dict)   # team -> kickoff returners, same
     kickers: dict[str, list[tuple[str, str]]] = field(default_factory=dict)     # team -> place kickers, see :func:`place_kickers`
     formations: dict[str, "FormationBook"] = field(default_factory=dict)        # team -> its real looks, see :func:`team_formations`
+    sweeps: bool = False          # dynamic scenario: the two starting receivers get jet sweeps, see :func:`starter_sweeps`
 
 
 def snap_inputs(prepared: gs.PreparedGame, away: str, home: str, sim: gs.SimResult | None = None,
@@ -173,8 +177,8 @@ def snap_inputs(prepared: gs.PreparedGame, away: str, home: str, sim: gs.SimResu
     just as :func:`drop_fillers` filler). ``official``: :func:`official_returners`, the depth chart's, who go first
     even when game_sim does not simulate them (defenders), unless they are inactive. ``kickers``: :func:`place_kickers`.
     ``played``: :func:`season_players`, to leave out the roster filler when game_sim has not done it
-    (``drop_fillers`` block off). With the block on the engine has exactly game_sim's active players, a filler
-    re-activated by hand included.
+    (``drop_fillers`` block off). Of game_sim's active players only the real rotation takes part, in every scenario
+    (``game_sim.rotation_only``); the others' volume goes to it.
     ``formations``: :func:`team_formations`; a team without them gets generic looks that change nothing."""
     p = prepared.players
     on = p["active"].astype(bool) | (p["filler"].fillna(False).astype(bool) if "filler" in p else False)
@@ -184,6 +188,7 @@ def snap_inputs(prepared: gs.PreparedGame, away: str, home: str, sim: gs.SimResu
         chart = {t: [r for r in (official or {}).get(t, {}).get(role, []) if r[0] not in inactive] for t in (away, home)}
         return {t: list(dict.fromkeys([*chart[t], *(tuple(r) for r in (own or {}).get(t, []) if r[0] in active)]))
                 for t in (away, home) if chart[t] or t in (own or {})}
+    p = gs.rotation_only(p)
     keep = p["active"].astype(bool) & p["team"].isin([away, home])
     cols = ["gsis_id", "player_name", "team", "position", "target_share", "carry_share", "catch_rate", "ypr", "ypc",
             "int_rate", "is_starting_qb"] + (["play_prob"] if "play_prob" in p else [])
@@ -285,6 +290,11 @@ def _specialists(con: Any, column: str, teams: Sequence[str], before: Any) -> di
 # situation and each player's expected targets stay exactly those of game_sim.
 FORMATION_WEIGHT = 0.5
 SWEEP_MIN_CARRY_SHARE = 0.02     # a WR / TE runs the ball only with more of the team's carries than this in game_sim
+# Jet sweeps of the dynamic scenario. 2024-26: a WR1 / WR2 with three or more carries in his last 16 games runs 0.41-0.46
+# times a game (1.6% of the team's carries); the others 0.04-0.06.
+SWEEP_RUNNER_MIN = 0.005
+SWEEP_RUNNER_SHARE = 0.016
+SWEEP_OTHER_SHARE = 0.002
 TARGET_LIFT = {"RB": (0.93, 1.01, 1.87, 0.0), "TE": (0.84, 1.59, 0.90, 1.10), "WR": (1.06, 0.85, 0.85, 1.02),
                "WR3": (1.13, 0.64, 0.63, 1.70)}               # packages 11, 12, 21, empty; WR3: third receiver and beyond
 SITUATION_USE = {"early_down": (0.655, 0.573), "third_short": (0.075, 0.516), "third_long": (0.159, 0.925),
@@ -616,6 +626,22 @@ def drop_stray_carries(roster: pd.DataFrame) -> pd.DataFrame:
     return roster.assign(carry_share=share.where(~back, share * (1 + lost / float(share[back].sum()))))
 
 
+def starter_sweeps(roster: pd.DataFrame, own: pd.Series) -> pd.DataFrame:
+    """``roster`` with jet sweeps for the two most targeted WRs: at least :data:`SWEEP_RUNNER_SHARE` of the team's
+    carries for one who already runs them (``own``, his game_sim carry share, from :data:`SWEEP_RUNNER_MIN`) and
+    :data:`SWEEP_OTHER_SHARE` for the rest. The backs give those carries up. Unchanged without backs."""
+    back = roster["position"].isin(["RB", "FB", "HB"]) & (roster["carry_share"] > 0)
+    wr = roster[(roster["position"] == "WR") & (roster["target_share"] > 0)].sort_values("target_share", ascending=False, kind="stable").index[:2]
+    share, total = roster["carry_share"].astype(float), float(roster["carry_share"].sum())
+    least = own[wr].map(lambda x: SWEEP_RUNNER_SHARE if x >= SWEEP_RUNNER_MIN else SWEEP_OTHER_SHARE) * total
+    more = np.maximum(np.maximum(own[wr], least) - share[wr], 0.0)
+    pool = float(share[back].sum())
+    if not back.any() or more.sum() >= pool:
+        return roster
+    share[wr] += more
+    return roster.assign(carry_share=share.where(~back, share * (1 - float(more.sum()) / pool)))
+
+
 def _cdf(p: Any) -> list[float]:
     """Cumulative shares of ``p`` for :func:`_draw`; empty when nobody has any."""
     c = np.cumsum(np.asarray(p, float))
@@ -635,7 +661,10 @@ class _Team:
         self.team = team
         p = inp.params[team]
         self.p = p
-        roster = drop_stray_carries(inp.players[inp.players["team"] == team].reset_index(drop=True))
+        mine = inp.players[inp.players["team"] == team].reset_index(drop=True)
+        roster = drop_stray_carries(mine)
+        if inp.sweeps:
+            roster = starter_sweeps(roster, mine["carry_share"].astype(float))
         self._skill: dict[str, list[str]] | None = None
         self.sitting: list[str] = []
         if inp.availability and "play_prob" in roster:
@@ -1864,6 +1893,14 @@ def _pick_typical(inp: SnapInputs, base: int, n: int) -> tuple[int, int | None, 
     return *search.pick, note
 
 
+def _pick_dynamic(inp: SnapInputs, base: int, n: int) -> tuple[int, str]:
+    """An open script: of ``n`` seeds from ``base``, the game closest to the median score and number of plays
+    (:func:`_distance`). No player is looked at, so anybody in the rotation may have a big or a quiet day."""
+    teams = settled_teams(inp)
+    best = min(range(n), key=lambda i: _distance(_summary(_Game(inp, base + i, teams=teams, fast_stats_only=True).run()), inp.targets))
+    return base + best, "guion abierto: el más cercano al marcador y ritmo medianos, sin ajustar a los jugadores"
+
+
 def _pick_alternative(inp: SnapInputs, base: int, n: int) -> tuple[int, str]:
     """An upset: among games where the underdog wins, the one closest to the mirrored scoreline (the
     favourite's median for the underdog and vice versa). If none of the first ``n`` games is an upset,
@@ -1904,10 +1941,12 @@ def simulate_snap_by_snap(game_inputs: SnapInputs, seed: int | None = None, scen
     * ``"typical"``: the first of up to ``n_candidates`` seeds (:data:`MEDIAN_CANDIDATES`) that the Monte Carlo
       favourite wins with both scores and every starter inside their bands around the game_sim medians, else
       the one that misses by least, see :func:`_pick_typical`. ``SnapGame.tail_seed``: its 4th quarter was redrawn from that seed;
+    * ``"dynamic"``: an open script, see :func:`_pick_dynamic` (``n_candidates``: :data:`DYNAMIC_CANDIDATES`), where the
+      two starting receivers of each team may run jet sweeps (:func:`starter_sweeps`);
     * ``"alternative"``: an upset, see :func:`_pick_alternative` (``n_candidates``: :data:`ALTERNATIVE_CANDIDATES`);
     * ``"random"``: the game drawn from ``seed``.
 
-    With ``seed=None`` typical and alternative use their fixed :func:`scenario_seed`, so the same inputs
+    With ``seed=None`` typical, dynamic and alternative use their fixed :func:`scenario_seed`, so the same inputs
     always give exactly the same game; random draws a fresh seed. The point / tempo calibration always
     uses the game's own ``scenario_seed(game_id, "calibration")``, so the scenarios share the same engine
     inputs and never depend on each other.
@@ -1948,10 +1987,14 @@ def simulate_snap_by_snap(game_inputs: SnapInputs, seed: int | None = None, scen
     base, tail = int(seed), None
     game_inputs, excluded = exclude_players(game_inputs, list(excluded_players or []))
     game_inputs = probable_lineup(game_inputs)
+    if scenario == "dynamic":
+        game_inputs = replace(game_inputs, sweeps=True)
     if calibrate_points:
         calibrate(game_inputs, seed=scenario_seed(game_inputs.game_id, "calibration") % (2**31))
     if scenario == "typical":
         chosen, tail, note = _pick_typical(game_inputs, base, n_candidates or MEDIAN_CANDIDATES)
+    elif scenario == "dynamic":
+        chosen, note = _pick_dynamic(game_inputs, base, n_candidates or DYNAMIC_CANDIDATES)
     elif scenario == "alternative":
         chosen, note = _pick_alternative(game_inputs, base, n_candidates or ALTERNATIVE_CANDIDATES)
     else:

@@ -686,6 +686,7 @@ def load_players(con: duckdb.DuckDBPyConnection, game_id: str, calibration: Mapp
             gamma = float(cal.get(key, 1.0))
             if gamma != 1.0 and df.loc[nq, col].sum() > 0:
                 df.loc[nq, col] = concentrate_shares(df.loc[nq, col].to_numpy(float), gamma, df.loc[nq, col].sum())
+    df["regular"] = regular_players(df, recent_usage(con, ids, gdate))      # read by the snap-by-snap games only
     return df.drop(columns=["tgt", "rec", "rec_yds", "car", "rush_yds", "att", "ints", "qb_starts"]
                    ).reset_index(drop=True)
 
@@ -851,6 +852,76 @@ def drop_fillers(players: pd.DataFrame, played: Mapping[str, frozenset[str]]) ->
             share = {c: float(df.at[i, c]) for c in ("target_share", "carry_share")}
             df.loc[i, ["target_share", "carry_share"]] = 0.0
             _redistribute(df, team, share, group[i])
+    return df
+
+
+ROTATION_MIN_SNAP_SHARE = 0.15   # a back, receiver or tight end is in the rotation with this recent share of the snaps,
+ROTATION_MIN_OPPORTUNITIES = 2.0 # or this many targets + carries per game over his last ROTATION_GAMES,
+ROTATION_STAR_USAGE = 0.12       # or, without recent games, more than this target + carry share when he last played
+ROTATION_GAMES = 5
+ROTATION_HISTORY_DAYS = 365      # games older than this no longer count (the deploy database keeps two seasons of snaps)
+ROTATION_MIN_BODIES = {"RB": 1, "WR": 2, "TE": 1}      # a team never lines up with fewer: the next most used fill in
+
+
+def recent_usage(con: duckdb.DuckDBPyConnection, ids: Sequence[str], before: Any) -> pd.DataFrame:
+    """Per player (``gsis_id``): ``opportunities`` = real targets + carries per game over his last :data:`ROTATION_GAMES`
+    games in the :data:`ROTATION_HISTORY_DAYS` before ``before``, and ``last_game`` (date); no row without any. A game with snaps but no touch counts as zero, and
+    fewer than :data:`COLD_START_GAMES` games are averaged over that many: one busy night is not a role."""
+    have = {r[0] for r in con.execute("SELECT table_name FROM information_schema.tables").fetchall()}
+    snaps = "snap_counts WHERE offense_snaps > 0" if "snap_counts" in have else next((t for t in ("skill_games", "snaps") if t in have), None)
+    extra = f"""UNION ALL SELECT x.gsis_id, CAST(s.game_date AS DATE), 0 FROM (SELECT gsis_id, game_id FROM {snaps}) x
+                JOIN schedules s USING (game_id) WHERE x.gsis_id IS NOT NULL""" if snaps else ""
+    return con.execute(f"""
+        WITH u AS (SELECT gsis_id, CAST(game_date AS DATE) AS d, COALESCE(targets, 0) + COALESCE(carries, 0) AS n FROM player_weekly {extra}),
+        g AS (SELECT gsis_id, d, SUM(n) AS n, ROW_NUMBER() OVER (PARTITION BY gsis_id ORDER BY d DESC) AS rn FROM u
+              WHERE d < CAST(? AS DATE) AND d >= CAST(? AS DATE) - {ROTATION_HISTORY_DAYS} AND list_contains(?, gsis_id) GROUP BY 1, 2)
+        SELECT gsis_id, SUM(n) / CAST(GREATEST(COUNT(*), {COLD_START_GAMES}) AS DOUBLE) AS opportunities, MAX(d) AS last_game FROM g WHERE rn <= {ROTATION_GAMES} GROUP BY 1""",
+                       [str(before), str(before), [str(x) for x in ids]]).df()
+
+
+def regular_players(players: pd.DataFrame, usage: pd.DataFrame) -> np.ndarray:
+    """Who really belongs to his team's rotation (``usage``: :func:`recent_usage`), True for every quarterback. Backs,
+    receivers and tight ends need recent games (not ``roster_only``) with :data:`ROTATION_MIN_SNAP_SHARE` of the snaps or
+    :data:`ROTATION_MIN_OPPORTUNITIES`; or a usage above :data:`ROTATION_STAR_USAGE`, over at least
+    :data:`COLD_START_GAMES` real games, when they last played (back from injury), or expected in an NFL debut."""
+    u = usage.drop_duplicates("gsis_id").set_index("gsis_id").reindex(players["gsis_id"])
+    num = lambda c: pd.to_numeric(players[c], errors="coerce").fillna(0.0).to_numpy(float)  # noqa: E731
+    recent = ~players["roster_only"].fillna(False).astype(bool).to_numpy()
+    plays = (num("snap_share_ewm5") >= ROTATION_MIN_SNAP_SHARE) | (u["opportunities"].fillna(0.0).to_numpy(float) >= ROTATION_MIN_OPPORTUNITIES)
+    star = (num("target_share_ewm5") + num("carry_share_ewm5") > ROTATION_STAR_USAGE) & (num("qual_games") >= COLD_START_GAMES) \
+        & u["last_game"].notna().to_numpy()
+    debut = (num("prior_games") == 0) & (num("target_share") + num("carry_share") > ROTATION_STAR_USAGE)
+    return (players["position"] == "QB").to_numpy() | (recent & plays) | star | debut
+
+
+def rotation_only(players: pd.DataFrame) -> pd.DataFrame:
+    """``players`` with the active ones outside their team's rotation (``regular`` False, :func:`regular_players`) made
+    inactive. Their target / carry share goes to the regulars of their position group in proportion to what each has, or
+    to the whole team when the group has none, so team totals do not change. A group left short of
+    :data:`ROTATION_MIN_BODIES` keeps its most used. The snap-by-snap games use it; the Monte Carlo run does not."""
+    if "regular" not in players:
+        return players
+    df = players.copy()
+    group = df["position"].replace({"FB": "RB", "HB": "RB"})
+    on, use = df["active"].astype(bool), df["target_share"] + df["carry_share"]
+    keep = on & (df["regular"].astype(bool) | (group == "QB"))
+    for team in df["team"].unique():
+        mine = on & (df["team"] == team)
+        for g, least in ROTATION_MIN_BODIES.items():
+            short = least - int((keep & mine & (group == g)).sum())
+            if short > 0:
+                keep.loc[use[mine & ~keep & (group == g)].sort_values(ascending=False, kind="stable").index[:short]] = True
+        gone = mine & ~keep
+        for c in ("target_share", "carry_share"):
+            for g in group[gone].unique():
+                lost = float(df.loc[gone & (group == g), c].sum())
+                to = mine & keep & (group == g) & (df[c] > 0)
+                if not to.any():
+                    to = mine & keep & (group != "QB") & (df[c] > 0)
+                if lost > 0 and to.any():
+                    df.loc[to, c] *= 1 + lost / float(df.loc[to, c].sum())
+            df.loc[gone, c] = 0.0
+        df.loc[gone, "active"] = False
     return df
 
 

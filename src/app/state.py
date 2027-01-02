@@ -1544,17 +1544,20 @@ def cached_simulation(version: str, game_id: str, overrides_json: str, n_trials:
                                 weather=json.loads(weather))
 
 
-SNAP_SCENARIOS = {"🎯 Simulación Típica": "typical", "🔀 Simulación Alternativa": "alternative",
+SNAP_SCENARIOS = {"🎯 Simulación Típica": "typical", "⚡ Simulación Dinámica": "dynamic", "🔀 Simulación Alternativa": "alternative",
                   "🎲 Simulación Aleatoria": "random"}
 SNAP_SCENARIO_HELP = {
     "typical": f"Hasta {ss.MEDIAN_CANDIDATES:,} partidos desde la semilla fija sha256(game_id_typical): se queda con el primero que gana el "
                f"favorito del modelo con el marcador a ±{ss.SCORE_BAND:.0f} puntos y cada titular a ±{ss.YARDS_BAND:.0f} yardas (y ±{ss.PASS_TD_BAND:.0f} TD de pase) "
                "de su mediana del Monte Carlo. Si ninguno lo cumple, vuelve a sortear el último cuarto de los mejores y, si tampoco, elige el de menor "
                "desviación máxima. Siempre es el mismo partido.",
+    "dynamic": f"Semilla fija sha256(game_id_dynamic): de {ss.DYNAMIC_CANDIDATES} partidos, el más cercano al marcador y ritmo medianos, sin "
+               "ajustar a ningún jugador; los dos receptores titulares pueden correr jet sweeps. Siempre es el mismo partido.",
     "alternative": "Semilla fija sha256(game_id_alternative): una sorpresa, el underdog gana con un marcador cercano "
                    "al inverso del típico. Siempre es el mismo partido.",
-    "random": "Un partido cualquiera de la distribución; «Generar Nueva Aleatoria» sortea otro sin tocar los otros dos.",
+    "random": "Un partido cualquiera de la distribución; «Generar Nueva Aleatoria» sortea otro sin tocar los demás.",
 }
+THREAD_SCENARIOS = {k: v for k, v in SNAP_SCENARIOS.items() if v in ("typical", "dynamic")}      # games an X thread can describe
 
 
 def official_returners(version: str, game_id: str) -> str:
@@ -1587,7 +1590,7 @@ def upcoming_teams(version: str, game_id: str) -> tuple[str, ...]:
 def cached_snap_game(version: str, game_id: str, scenario: str, random_seed: int | None, n_trials: int, seed: int,
                      depth: str = "null", weather: str = "null", excluded: str = "[]", returners: str = "{}") -> ss.SnapGame:
     """One snap-by-snap game (``snap_sim``) from the same prepared inputs as the Monte Carlo sim
-    (depth overrides and weather included). ``typical`` / ``alternative`` use their fixed
+    (depth overrides and weather included). ``typical`` / ``dynamic`` / ``alternative`` use their fixed
     sha256(game_id) seeds and ignore ``random_seed`` (pass None so the cache key never depends on it);
     ``random`` plays ``random_seed`` (``session_state["snap_random_seed"]``).
 
@@ -1766,10 +1769,10 @@ def thread_out(game_id: str) -> list[str]:
     return out or ([str(x) for x in res.get("out", [])] if res.get("game_id") == str(game_id) else [])
 
 
-def open_typical_replay(game_id: str, out_ids: Sequence[str]) -> None:
+def open_thread_replay(game_id: str, out_ids: Sequence[str], scenario: str = "typical") -> None:
     """'🎬 Abrir el replay' callback: the replay tab on the very game the thread describes."""
     open_snap_with_out(game_id, out_ids)
-    st.session_state["snap_scenario"] = next(k for k, v in SNAP_SCENARIOS.items() if v == "typical")
+    st.session_state["snap_scenario"] = next(k for k, v in SNAP_SCENARIOS.items() if v == scenario)
 
 
 @st.cache_data(show_spinner=False, ttl=86400, max_entries=64)
@@ -1867,7 +1870,7 @@ def snap_random_seed() -> int:
 
 
 def new_snap_random() -> None:
-    """'Generar Nueva Aleatoria' callback: a new random seed; typical / alternative are untouched."""
+    """'Generar Nueva Aleatoria' callback: a new random seed; the fixed scenarios are untouched."""
     st.session_state["snap_random_seed"] = ss.new_random_seed()
 
 

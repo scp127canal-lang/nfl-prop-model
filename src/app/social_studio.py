@@ -1,7 +1,7 @@
 """📱 X / Twitter Thread Studio: a 6-post thread, a box-score card and an exportable package for one game.
 
 Every number comes from the app's own data: the Monte Carlo run (10,000 trials), the devigged market
-(rule 5), the point-in-time defensive tables and the "typical" snap-by-snap game, i.e. the one the replay
+(rule 5), the point-in-time defensive tables and the "typical" (or "dynamic") snap-by-snap game, i.e. the one the replay
 tab records as video. Nothing is estimated for the text: a metric the database does not have (e.g.
 man / zone coverage while nflverse has not published participation data) is left out.
 
@@ -207,7 +207,7 @@ def box_line(snap: ss.SnapGame, side: str, gsis_id: str) -> dict[str, int]:
 @dataclass
 class ThreadData:
     """Everything the thread needs. ``sim`` is the scenario of the video (the What-If run when ``out`` is
-    not empty, else ``base``) and ``snap`` its typical game."""
+    not empty, else ``base``) and ``snap`` its replayed game, typical or dynamic."""
     game_id: str
     away: str
     home: str
@@ -220,6 +220,11 @@ class ThreadData:
     rush_def: dict[str, dict[str, float]] = field(default_factory=dict)
     leans: dict[tuple[str, str], str] = field(default_factory=dict)              # (gsis_id, stat) -> matchup_lean
     history: dict[tuple[str, str], list[float]] = field(default_factory=dict)    # (gsis_id, stat) -> values, newest first
+
+    @property
+    def dynamic(self) -> bool:
+        """The replayed game is the open-script one (⚡), which the posts must not call typical."""
+        return self.snap.scenario == "dynamic"
 
     def name(self, pid: str, short: bool = True) -> str:
         for s in (self.base, self.sim):
@@ -350,8 +355,9 @@ def _post_summary(d: ThreadData, es: bool) -> str:
         rows.append(("Nuestro % vs. el del mercado" if es else "Our % vs. the market's", 8))
     if d.out:
         rows.append((f"{'Sin' if es else 'Without'} {_names([d.name(p) for p in d.out], 'y' if es else 'and')}.", 0))
-    rows += [("", 0), *lines, ("", 0),
-             ("🎬 " + ("El partido típico, en video" if es else "The typical game, on video"), 9)]
+    video = ("Nuestra simulación, en video" if es else "Our simulated game, on video") if d.dynamic else \
+        "El partido típico, en video" if es else "The typical game, on video"
+    rows += [("", 0), *lines, ("", 0), ("🎬 " + video, 9)]
     return fit_lines(rows)
 
 
@@ -361,7 +367,9 @@ def build_what_if_tweet(d: ThreadData, es: bool) -> str:
     two simulated games differ by luck far more than by one absence."""
     if not d.out:
         s, a, h = d.snap, team_name(d.away), team_name(d.home)
-        rows = [(f"{'Así termina nuestro partido típico' if es else 'How our typical game ends'}: {a} {s.away_score}, {h} {s.home_score}.", 0),
+        ends = ("Así termina el partido que simulamos" if es else "How the game we simulated ends") if d.dynamic else \
+            "Así termina nuestro partido típico" if es else "How our typical game ends"
+        rows = [(f"{ends}: {a} {s.away_score}, {h} {s.home_score}.", 0),
                 ("", 0), (f"{'Los que más cerca están de anotar' if es else 'The likeliest to find the end zone'}:", 0)]
         rows += [(f"• {ss.short_name(t['name'])} ({team_name(t['team'])}): {_p(t['prob'])}", max(0, i - 1))
                  for i, t in enumerate(td_chances(d.sim, 5))]
@@ -371,7 +379,8 @@ def build_what_if_tweet(d: ThreadData, es: bool) -> str:
     plural = len(d.out) > 1
     card = card_data(d)
     rows = [(f"{'¿Y si' if es else 'What if'} {who} {('no juegan' if plural else 'no juega') if es else ('sit' if plural else 'sits')}? "
-             + ("Así queda nuestro partido típico:" if es else "Here's how our typical game ends:"), 0),
+             + (("Así queda el partido que simulamos:" if es else "Here's how the game we simulated ends:") if d.dynamic else
+                "Así queda nuestro partido típico:" if es else "Here's how our typical game ends:"), 0),
             (f"{team_name(d.away)} {card['score']['away']}, {team_name(d.home)} {card['score']['home']}", 0), ("", 0)]
     tds = {t["gsis_id"]: _p(t["prob"]) for t in card["tds"]}
     for i, (pid, kind) in enumerate(card["featured"]):
@@ -545,7 +554,7 @@ def build_thread(d: ThreadData, lang: str = "es") -> list[dict[str, Any]]:
         raise ValueError(f"lang must be one of {sorted(LANGS.values())}")
     es = lang == "es"
     texts = [_post_summary(d, es), build_what_if_tweet(d, es), *_posts_matchups(d, es), _post_distribution(d, es)]
-    kinds = ["summary", "what_if" if d.out else "typical_box", "pass_rush", "coverage", "run_defense", "distribution"]
+    kinds = ["summary", "what_if" if d.out else "dynamic_box" if d.dynamic else "typical_box", "pass_rush", "coverage", "run_defense", "distribution"]
     media = ["video", "box_score", None, None, None, None]
     return [{"n": i + 1, "kind": k, "text": t, "media": m} for i, (k, t, m) in enumerate(zip(kinds, texts, media))]
 
@@ -604,7 +613,7 @@ def _signature(dr: ImageDraw.ImageDraw, x: float, y: float, size: int) -> float:
 
 def card_title(d: ThreadData) -> str:
     if not d.out:
-        return "TYPICAL GAME SIM"
+        return "DYNAMIC GAME SIM" if d.dynamic else "TYPICAL GAME SIM"
     names = [d.name(p).upper() for p in d.out]
     return f"IF {' & '.join(names)} {'SITS' if len(names) == 1 else 'SIT'}"
 
@@ -764,7 +773,8 @@ def video_basename(away: str, home: str) -> str:
 def thread_package(d: ThreadData, tweets: Sequence[Mapping[str, Any]], lang: str) -> dict[str, Any]:
     v = video_basename(d.away, d.home)
     return {"version": PACKAGE_VERSION, "game_id": d.game_id, "away": d.away, "home": d.home, "lang": lang,
-            "n_trials": int(d.sim.n_trials), "scenario": "what_if" if d.out else "typical",
+            "n_trials": int(d.sim.n_trials), "scenario": "what_if" if d.out else "dynamic" if d.dynamic else "typical",
+            "game_mode": "dynamic" if d.dynamic else "typical",
             "out": [d.name(p, short=False) for p in d.out],
             "video_score": {"away": d.snap.away_score, "home": d.snap.home_score, "seed": d.snap.seed},
             "media": {"box_score": CARD_FILE, "video": [f"{v}.mp4", f"{v}.webm"]},

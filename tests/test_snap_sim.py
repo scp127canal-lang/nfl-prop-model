@@ -1357,3 +1357,133 @@ def test_replay_shows_flags_pills_tackles_cards_and_glides(games):
         assert "phaseAt(" in fn(view) and "stage(" in fn(view), view
     assert "composeAt(c, i, ph)" in fn("exportVideo")
     assert "glideFrame(i, fx.k)" in fn("renderFieldTo") and "cardFrame(fx.card, fx.ms)" in fn("renderFieldTo")
+
+
+# ======================================================================================
+# Real rotation only, and the dynamic scenario
+# ======================================================================================
+MODES = ("typical", "dynamic", "alternative", "random")
+
+
+def _usage_row(n, pos, snap, t, c, *, ro=False, qual=20, **kw):
+    return {"gsis_id": n, "player_name": n, "team": "BAL", "position": pos, "active": True, "roster_only": ro, "snap_share_ewm5": snap,
+            "target_share": t, "carry_share": c, "target_share_ewm5": t, "carry_share_ewm5": c, "qual_games": qual, "prior_games": qual} | kw
+
+
+def test_who_is_in_the_rotation():
+    rows = pd.DataFrame([
+        _usage_row("qb", "QB", np.nan, 0.0, 0.1), _usage_row("rb1", "RB", 0.6, 0.08, 0.6), _usage_row("touches", "RB", 0.1, 0.01, 0.09),
+        _usage_row("rb4", "RB", 0.05, 0.01, 0.02), _usage_row("edge", "WR", 0.15, 0.03, 0.0), _usage_row("wr5", "WR", 0.149, 0.03, 0.0),
+        _usage_row("star", "WR", np.nan, 0.0, 0.0, ro=True, target_share_ewm5=0.22), _usage_row("retired", "WR", 0.8, 0.0, 0.0, ro=True, target_share_ewm5=0.22),
+        _usage_row("stale", "WR", 0.3, 0.02, 0.0, ro=True), _usage_row("debut", "WR", np.nan, 0.15, 0.0, ro=True, qual=0, target_share_ewm5=np.nan),
+        _usage_row("rookie", "WR", np.nan, 0.03, 0.0, ro=True, qual=0, target_share_ewm5=np.nan)])
+    usage = pd.DataFrame([{"gsis_id": n, "opportunities": {"touches": 2.0, "rb4": 1.9, "stale": 3.0}.get(n, 0.5),
+                           "last_game": pd.Timestamp("2026-09-20")} for n in rows["gsis_id"] if n not in ("retired", "debut", "rookie")])
+    got = set(rows["gsis_id"][gs.regular_players(rows, usage)])
+    assert got == {"qb", "rb1", "touches", "edge", "star", "debut"}
+
+
+def test_recent_usage_is_point_in_time_and_needs_a_sample():
+    c = duckdb.connect()
+    c.execute("CREATE TABLE schedules AS SELECT 'g' || i AS game_id, DATE '2026-09-01' + CAST(7 * i AS INTEGER) AS game_date FROM range(1, 9) t(i)")
+    c.execute("CREATE TABLE player_weekly AS SELECT 'a' AS gsis_id, game_date, 3 AS targets, NULL::INTEGER AS carries FROM schedules "
+              "WHERE game_id IN ('g4', 'g6') UNION ALL SELECT 'a', game_date, 90, 9 FROM schedules WHERE game_id IN ('g7', 'g8') "
+              "UNION ALL SELECT 'b', game_date, 1, 3 FROM schedules WHERE game_id = 'g6'")
+    c.execute("CREATE TABLE snap_counts AS SELECT 'a' AS gsis_id, game_id, 20 AS offense_snaps FROM schedules WHERE game_id IN ('g4', 'g5', 'g6')")
+    u = gs.recent_usage(c, ["a", "b", "nobody"], "2026-10-20").set_index("gsis_id")      # the day of g7
+    assert u["opportunities"].to_dict() == pytest.approx({"a": 2.0, "b": 4 / 3})          # g5: on the field without a touch
+    assert str(u.at["a", "last_game"])[:10] == "2026-10-13" and "nobody" not in u.index
+    assert gs.recent_usage(c, ["a"], "2028-01-01").empty                                 # more than a year ago
+
+
+def test_rotation_keeps_the_volume_and_a_minimum_of_bodies():
+    df = pd.DataFrame([_usage_row("qb", "QB", 1.0, 0.0, 0.1, regular=True), _usage_row("rb1", "RB", 0.6, 0.08, 0.5, regular=True),
+                       _usage_row("rb2", "RB", 0.3, 0.04, 0.25, regular=True), _usage_row("rb3", "RB", 0.1, 0.02, 0.06, regular=False),
+                       _usage_row("wr1", "WR", 0.9, 0.3, 0.0, regular=True), _usage_row("wr4", "WR", 0.1, 0.03, 0.0, regular=False),
+                       _usage_row("wr5", "WR", 0.1, 0.01, 0.01, regular=False), _usage_row("te2", "TE", 0.1, 0.05, 0.0, regular=False)])
+    out = gs.rotation_only(df)
+    on = out[out["active"]].set_index("gsis_id")
+    assert set(on.index) == {"qb", "rb1", "rb2", "wr1", "wr4", "te2"}        # the group's most used fill an empty spot
+    for c in ("target_share", "carry_share"):
+        assert on[c].sum() == pytest.approx(df[c].sum())
+    assert on.at["qb", "carry_share"] == 0.1 and on.at["rb1", "target_share"] == pytest.approx(0.08 * (1 + 0.02 / 0.12))
+    assert df["active"].all() and gs.rotation_only(df.drop(columns="regular"))["active"].all()
+
+
+@pytest.fixture(scope="module")
+def with_marginals(con, inputs):
+    """The prepared game with a deep back, receiver and tight end on each team, all with volume in game_sim."""
+    prepared = gs.prepare_game(inputs.game_id, con=con, depth={})
+    p = prepared.players
+    extra = [{**p[(p["team"] == t) & (p["position"] == pos) & p["active"].astype(bool)].iloc[0], "gsis_id": f"DEEP_{t}_{pos}", "player_name": f"Deep {pos}",
+              "target_share": 0.08, "carry_share": 0.10, "regular": False, "is_starting_qb": False}
+             for t in (inputs.away, inputs.home) for pos in ("RB", "WR", "TE")]
+    prepared = dataclasses.replace(prepared, players=pd.concat([p, pd.DataFrame(extra)], ignore_index=True))
+    return prepared, ss.snap_inputs(prepared, inputs.away, inputs.home)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_no_marginal_player_in_any_scenario(inputs, with_marginals, mode):
+    prepared, inp = with_marginals
+    p = prepared.players
+    allowed = set(inp.players["gsis_id"])
+    regular = set(p.loc[p["active"].astype(bool) & p["regular"], "gsis_id"])
+    assert sum(str(x).startswith("DEEP_") for x in p.loc[p["active"].astype(bool), "gsis_id"]) == 6 and allowed <= regular
+    inp = dataclasses.replace(inp, player_medians={k: v for k, v in inputs.player_medians.items() if k in allowed})
+    for seed in range(8 if mode == "random" else 1):
+        g = ss.simulate_snap_by_snap(inp, seed=seed if mode == "random" else None, scenario=mode, n_candidates=20)
+        seen = set(g.box_score["away"]) | set(g.box_score["home"])
+        for x in g.plays:
+            seen |= {*(x["formation_players"] or []), x["primary_player"], x["secondary_player"]} - {None}
+        assert seen and seen <= allowed
+
+
+def test_marginal_volume_goes_to_the_regulars(with_marginals):
+    prepared, inp = with_marginals
+    p = prepared.players[prepared.players["active"].astype(bool)]
+    for c in ("target_share", "carry_share"):
+        assert inp.players.groupby("team")[c].sum().to_dict() == pytest.approx(p.groupby("team")[c].sum().to_dict())
+
+
+def test_dynamic_is_deterministic_and_ignores_the_players(inputs, fixed_games):
+    import hashlib
+    base = int(hashlib.sha256(f"{inputs.game_id}_dynamic".encode()).hexdigest()[:15], 16)
+    shared = _fresh_inputs(inputs)
+    first = ss.simulate_snap_by_snap(shared, scenario="dynamic")
+    ss.simulate_snap_by_snap(shared, scenario="random")
+    assert _fingerprint(ss.simulate_snap_by_snap(shared, scenario="dynamic")) == _fingerprint(first)
+    assert first.scenario == "dynamic" and base <= first.seed < base + ss.DYNAMIC_CANDIDATES == base + 100 and first.tail_seed is None
+    blind = dataclasses.replace(_fresh_inputs(inputs), player_medians={})
+    assert ss.simulate_snap_by_snap(blind, scenario="dynamic").seed == first.seed           # no starter band, no median
+    assert not shared.sweeps
+    typ = ss.simulate_snap_by_snap(shared, scenario="typical", n_candidates=20)
+    assert _fingerprint(typ) == _fingerprint(fixed_games[0])                                # the other modes do not move
+    dyn = dataclasses.replace(inputs, sweeps=True)
+    seed, _ = ss._pick_dynamic(dyn, 40, 25)
+    assert seed == min(range(40, 65), key=lambda s: ss._distance(ss._summary(ss._Game(dyn, s, record=False).run()), dyn.targets))
+
+
+def test_only_dynamic_gives_the_starting_receivers_jet_sweeps(inputs):
+    pl = inputs.players
+    wr = pl["position"] == "WR"
+    top = {t: pl[wr & (pl["team"] == t)].sort_values("target_share", ascending=False, kind="stable")["gsis_id"].tolist()
+           for t in (inputs.away, inputs.home)}
+    fast = {ids[0] for ids in top.values()}                          # WR1 already runs sweeps, WR2 never
+    pl = pl.assign(carry_share=np.where(pl["gsis_id"].isin(fast), 0.01, np.where(wr, 0.0, pl["carry_share"])))
+    car = ss.BOX_INDEX["car"]
+    runs = {}
+    for sweeps in (False, True):
+        inp = dataclasses.replace(inputs, players=pl, sweeps=sweeps)
+        teams = ss.settled_teams(inp)
+        for side, t in teams.items():
+            assert t.roster["carry_share"].sum() == pytest.approx(pl.loc[pl["team"] == t.team, "carry_share"].sum())
+        total = {}
+        for s in range(150):
+            for box in ss._Game(inp, s, teams=teams, fast_stats_only=True).run().box.values():
+                for k, v in box.items():
+                    total[k] = total.get(k, 0) + v[car]
+        runs[sweeps] = {k: n / 150 for k, n in total.items() if n and k in set(pl.loc[wr, "gsis_id"])}
+    assert runs[False] == {}
+    assert fast <= set(runs[True]) <= {x for ids in top.values() for x in ids[:2]}          # WR3 and beyond never
+    assert all(0.2 < runs[True][k] < 0.8 for k in fast)                                     # occasional, as in the league
+    assert all(n < 0.2 for k, n in runs[True].items() if k not in fast)

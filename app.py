@@ -812,6 +812,9 @@ def thread_tab(version: str, settings: state.Settings) -> None:
                      format_func=dict(zip(games["game_id"], games["label"])).get)
         lang = social.LANGS[st.segmented_control("Idioma", list(social.LANGS), default="Español", required=True,
                                                  key="thread_lang")]
+        mode = st.segmented_control("Simulación", list(state.THREAD_SCENARIOS), default=next(iter(state.THREAD_SCENARIOS)), required=True,
+                                    key="thread_scenario", help=" · ".join(state.SNAP_SCENARIO_HELP[v] for v in state.THREAD_SCENARIOS.values()))
+    scenario = state.THREAD_SCENARIOS[mode]
     game = games.set_index("game_id").loc[gid].to_dict()
     away, home = str(game["away_team"]), str(game["home_team"])
     spec, wjson = state.applied_depth_spec(), state.weather_json(state.game_weather(version, gid))
@@ -821,7 +824,7 @@ def thread_tab(version: str, settings: state.Settings) -> None:
         out = [x for x in state.thread_out(gid) if x in set(base.players["gsis_id"])]
         # same call as the replay tab, so the box score is the one in the exported video
         snap_spec = state.what_if_spec(sim(settings.n_trials, spec).players, spec, out) if out else spec
-        snap = state.cached_snap_game(version, gid, "typical", None, settings.n_trials, settings.seed,
+        snap = state.cached_snap_game(version, gid, scenario, None, settings.n_trials, settings.seed,
                                       state.depth_json(snap_spec), wjson, json.dumps(sorted(out)), state.official_returners(version, gid))
         lines = state.cached_game_main_lines(version, gid, settings.devig_method, settings.sharp_priority())
         data = social.ThreadData(
@@ -841,7 +844,7 @@ def thread_tab(version: str, settings: state.Settings) -> None:
     if out:
         st.warning("🧪 Hilo What-If · Sin: " + ", ".join(f"**{data.name(x, short=False)}**" for x in out))
     else:
-        st.caption("Sin bajas What-If: el tuit 2 usa el box score de la Simulación Típica. Marca jugadores OUT en "
+        st.caption(f"Sin bajas What-If: el tuit 2 usa el box score de la {mode.split(' ', 1)[1]}. Marca jugadores OUT en "
                    f"{WHATIF_TAB} o en {SNAP_TAB} para comparar escenarios.")
     if data.market["p_home"] is None:
         st.caption("Sin cuotas de moneyline para este partido: el tuit 1 omite la probabilidad del mercado.")
@@ -860,8 +863,8 @@ def thread_tab(version: str, settings: state.Settings) -> None:
         st.image(png, caption="Tarjeta del tuit 2 (1200×1350)")
         stem = f"{away}_at_{home}"
         st.download_button("🖼️ Descargar tarjeta PNG", png, f"{stem}_box_score.png", "image/png", key="thread_png")
-        st.button("🎬 Abrir el replay para exportar el video", key="thread_open_snap", on_click=state.open_typical_replay,
-                  args=(gid, out), help="Abre la Simulación Típica con estas mismas bajas: es el partido que describe el hilo.")
+        st.button("🎬 Abrir el replay para exportar el video", key="thread_open_snap", on_click=state.open_thread_replay,
+                  args=(gid, out, scenario), help=f"Abre la {mode.split(' ', 1)[1]} con estas mismas bajas: es el partido que describe el hilo.")
         st.download_button("📦 Exportar Paquete de Hilo (.json + PNG)",
                            social.package_zip(social.thread_package(data, final, lang), png), f"{stem}_thread.zip",
                            "application/zip", key="thread_zip", type="primary",

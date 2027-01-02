@@ -583,6 +583,10 @@ def test_snap_by_snap_tab_replays_selected_game(env, no_network):
     assert not at.exception, [e.value for e in at.exception]
     alternative = final()
     assert alternative != typical
+    at.segmented_control(key="snap_scenario").set_value("⚡ Simulación Dinámica").run()
+    assert not at.exception, [e.value for e in at.exception]
+    dynamic = final()
+    assert "guion abierto" in dynamic
     at.segmented_control(key="snap_scenario").set_value("🎲 Simulación Aleatoria").run()
     assert not at.exception, [e.value for e in at.exception]
     first = at.session_state["snap_random_seed"]
@@ -593,6 +597,8 @@ def test_snap_by_snap_tab_replays_selected_game(env, no_network):
     assert final() == typical                                   # a new random game leaves the typical one alone
     at.segmented_control(key="snap_scenario").set_value("🔀 Simulación Alternativa").run()
     assert final() == alternative
+    at.segmented_control(key="snap_scenario").set_value("⚡ Simulación Dinámica").run()
+    assert final() == dynamic
     assert no_network == []
 
 
@@ -711,12 +717,14 @@ def test_thread_studio_tab_builds_six_posts_and_the_package(env, no_network, mon
     assert at.selectbox(key="thread_game").value == env["game_id"]
     at.segmented_control(key="thread_lang").set_value("English").run()
     assert not at.exception and len(posts()) == 6 and " win: " in posts()[0]
+    at.segmented_control(key="thread_scenario").set_value("⚡ Simulación Dinámica").run()
+    assert not at.exception and "The game we simulated" not in posts()[0] and "How the game we simulated ends" in posts()[1]
     at.text_area[0].set_value("x" * 281).run()                    # too long: flagged, package blocked
     assert any("281/280" in e.value for e in at.error)
     at.button(key="thread_open_snap").click().run()
     assert not at.exception, [e.value for e in at.exception]
     assert at.session_state["main_tabs"] == "🏈 Snap-by-Snap Sim" and at.get("iframe")
-    assert at.segmented_control(key="snap_scenario").value == "🎯 Simulación Típica"
+    assert at.segmented_control(key="snap_scenario").value == "⚡ Simulación Dinámica"        # the game the thread describes
     assert no_network == []
 
 

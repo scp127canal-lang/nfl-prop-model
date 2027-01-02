@@ -76,6 +76,20 @@ def what_if(con, data):
     return dataclasses.replace(data, sim=sim, snap=snap, out=[star])
 
 
+def test_a_dynamic_game_is_never_called_typical(data, what_if):
+    for d in (data, what_if):
+        dyn = dataclasses.replace(d, snap=dataclasses.replace(d.snap, scenario="dynamic"))
+        for lang, word in (("es", "típico,|partido típico"), ("en", "typical game")):
+            posts = so.build_thread(dyn, lang)
+            assert all(so.tweet_length(p["text"]) <= so.MAX_CHARS for p in posts)
+            assert not any(re.search(word, p["text"]) for p in posts[:2])
+            assert re.search(word, " ".join(p["text"] for p in so.build_thread(d, lang)[:2]))
+        pack = so.thread_package(dyn, so.build_thread(dyn), "es")
+        assert pack["game_mode"] == "dynamic" and pack["scenario"] == ("what_if" if d.out else "dynamic")
+    dyn = dataclasses.replace(data, snap=dataclasses.replace(data.snap, scenario="dynamic"))
+    assert so.card_title(dyn) == "DYNAMIC GAME SIM" and so.build_thread(dyn)[1]["kind"] == "dynamic_box"
+
+
 # ======================================================================================
 # Openings
 # ======================================================================================
